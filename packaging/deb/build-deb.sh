@@ -235,7 +235,17 @@ EOF
 set -e
 
 # Stop the daemon on remove/upgrade; drop the enablement only on remove. Data
-# (/var/lib/screen-spy) and the conffile are deliberately left alone here.
+# (/var/lib/screen-spy) and the conffile survive even a purge: dpkg deletes
+# conffiles and empty directories on purge, so stash the conffile inside the
+# data directory here (which also keeps that directory non-empty, so dpkg does
+# not remove it) and restore it in postrm.
+if [ "$1" = remove ]; then
+    mkdir -p /var/lib/screen-spy
+    if [ -f /etc/screen-spy/server.toml ]; then
+        cp -p /etc/screen-spy/server.toml /var/lib/screen-spy/.server.toml.dpkg-preserve
+    fi
+fi
+
 if command -v systemctl >/dev/null 2>&1; then
     case "$1" in
     remove)
@@ -254,11 +264,31 @@ EOF
 #!/bin/sh
 set -e
 
-# On purge, clean up a dangling enablement symlink if prerm did not run. The
-# data directory and conffile are left for the administrator.
-if [ "$1" = purge ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl disable screen-spy-server >/dev/null 2>&1 || true
-fi
+# Only purge needs work. dpkg deletes the conffile and empties /etc/screen-spy
+# *before* this runs, so restore the conffile from the stash prerm left in the
+# data directory and keep the data directory. The zero-byte .keep stops dpkg's
+# post-purge rmdir from removing the data directory (it only removes empty
+# directories). The stash is deliberately left untouched on a plain remove:
+# `apt-get purge` first runs a plain remove (postrm `remove`) and only then
+# purges, so dropping the stash there would break the restore below.
+case "$1" in
+purge)
+    install -d -m750 /var/lib/screen-spy
+    : > /var/lib/screen-spy/.keep
+    if [ -f /var/lib/screen-spy/.server.toml.dpkg-preserve ]; then
+        install -d -m750 /etc/screen-spy
+        cp -p /var/lib/screen-spy/.server.toml.dpkg-preserve /etc/screen-spy/server.toml
+        chmod 640 /etc/screen-spy/server.toml
+        rm -f /var/lib/screen-spy/.server.toml.dpkg-preserve
+    fi
+    if getent passwd screen-spy >/dev/null 2>&1; then
+        chown -R screen-spy:screen-spy /var/lib/screen-spy
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable screen-spy-server >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
 
 exit 0
 EOF

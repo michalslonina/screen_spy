@@ -200,54 +200,21 @@ jobs:
           - format: portable
             image: ubuntu:24.04
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: screen-spy-${{ matrix.format }}-*
           merge-multiple: true
           path: dist
 
-      # Install the format's three packages into a clean container and run each
-      # binary's --version: proves the dependency set resolves and the binaries
-      # start on that distro. The portable leg is completed by the portable
-      # agent once its layout is fixed.
-      - name: Install and smoke
-        run: |
-          case "${{ matrix.format }}" in
-            deb)
-              docker run --rm -v "$PWD/dist:/pkg:ro" "${{ matrix.image }}" sh -c '
-                set -eu
-                apt-get update -qq
-                apt-get install -y -qq /pkg/*.deb >/dev/null
-                screen-spy-server --version
-                screen-spy --version
-                screen-spy-agent --version
-              '
-              ;;
-            rpm)
-              docker run --rm -v "$PWD/dist:/pkg:ro" "${{ matrix.image }}" sh -c '
-                set -eu
-                dnf install -y -q /pkg/*.rpm >/dev/null
-                screen-spy-server --version
-                screen-spy --version
-                screen-spy-agent --version
-              '
-              ;;
-            portable)
-              docker run --rm -v "$PWD/dist:/pkg:ro" "${{ matrix.image }}" sh -c '
-                set -eu
-                # The tarball carries no dependencies; install the agent's
-                # measured runtime libs, then extract every archive (a single
-                # tar -xzf with a glob only unpacks the first one).
-                apt-get update -qq
-                apt-get install -y -qq libgbm1 libwayland-client0 libxcb1 ffmpeg >/dev/null
-                mkdir -p /tmp/portable
-                for t in /pkg/*.tar.gz; do tar -xzf "$t" -C /tmp/portable; done
-                for bin in $(find /tmp/portable -type f -name "screen-spy*" -executable); do
-                  "$bin" --version
-                done
-              '
-              ;;
-          esac
+      # Install each format's three artifacts into a clean container, prove the
+      # binaries run, assert the shipped paths/modes/owners survive the package
+      # manager, and record the glibc floor per binary. One container per leg;
+      # every check is fatal, so a missing container, an unstartable binary, or
+      # a wrong path/mode fails the job.
+      - name: Verify ${{ matrix.format }} on ${{ matrix.image }}
+        run: packaging/verify-package.sh --format "${{ matrix.format }}" --image "${{ matrix.image }}" --dist "$PWD/dist"
 
   release:
     name: release
