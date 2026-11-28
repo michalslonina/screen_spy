@@ -46,16 +46,22 @@ All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`,
      `pts_ms * sample_rate / 1000`.
    - PLAY over UDP sends both tracks to their per-track client RTP ports.
      H.264/H.265 behavior is unchanged.
-   - PLAY now derives the egress-gate token from the request's
+   - DESCRIBE, SETUP, and PLAY are all gated through one shared
+     `player_allowed` check: the egress-gate token is drawn from the request's
      `Authorization: Basic` header first (`basic_auth_token`: the password is
      the token, or the user when the password is empty, or a bare value with no
-     `:`), falling back to the existing `?token=` query parameter. This lets
-     players that send Basic auth (ffmpeg, Home Assistant Generic Camera)
-     authenticate without putting the token in the URL. The query-token path is
-     unchanged.
+     `:`), falling back to the existing `?token=` query parameter. A rejected
+     DESCRIBE returns 401 with the `WWW-Authenticate: Basic
+     realm="screen-spy"` challenge and an empty body (no SDP), so an
+     unauthenticated client no longer learns tracks/codecs/layout; PLAY stays
+     gated as defense in depth. Publisher SETUP (after ANNOUNCE) is ingress and
+     is not gated here — RECORD authorizes it. This lets players that send
+     Basic auth (ffmpeg, Home Assistant Generic Camera) authenticate without
+     putting the token in the URL. The query-token path is unchanged.
    - Unit tests cover SDP audio advertisement, track-id parsing, ADTS stripping,
-     deriving the AAC track from a cached config, and Basic-auth/query-token
-     extraction.
+     deriving the AAC track from a cached config, Basic-auth/query-token
+     extraction, and gated DESCRIBE/SETUP (401 without/wrong token with an empty
+     body, 200 with both tracks, and publisher SETUP not gated).
 
 3. `src/codec/av1.rs`: behavior-neutral refactor of `parse_sequence_header`'s
    `level` binding to a single `let level = if ... { ... } else { ... }`

@@ -63,7 +63,9 @@ Media service: `GetProfiles`, `GetVideoSources`,
 
 `GetStreamUri` returns the media plane's RTSP URL for the requested profile
 token (server token embedded as Basic userinfo, exactly as `rtsp_url()` builds
-it): `rtsp://<agent>:<token>@<server>:8554/live/<agent>`. It stays plaintext
+it): `rtsp://<agent>:<token>@<server>:8554/live/<agent>`. The RTSP playback
+gate checks that token on DESCRIBE, SETUP, and PLAY (an unauthenticated
+DESCRIBE is 401 with no SDP). It stays plaintext
 `rtsp://` even when `[media].rtsps_bind` is set, because Home Assistant's ONVIF
 integration decodes with ffmpeg, which has no `rtsps` protocol; see
 [docs/media-tls.md](media-tls.md). `GetSnapshotUri`

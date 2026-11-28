@@ -240,8 +240,9 @@ Live output is idle until Start Media is pressed; the camera errors until then.
 The stream key is `live/<agent_id>`.
 
 RTSP (H.264 + AAC when the agent's publisher sends audio). RTSP playback
-requires the server token as HTTP Basic auth; Home Assistant's Generic Camera
-sends it from its username/password fields automatically:
+requires the server token as HTTP Basic auth — checked on DESCRIBE, SETUP, and
+PLAY (an unauthenticated DESCRIBE is 401 with no SDP); Home Assistant's Generic
+Camera sends it from its username/password fields automatically:
 
 | Field | Value |
 |---|---|

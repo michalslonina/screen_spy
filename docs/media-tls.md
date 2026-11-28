@@ -62,7 +62,9 @@ rtsps://AGENT_ID:TOKEN@SERVER:<rtsps_port>/live/AGENT_ID
 ```
 
 Authentication is identical to plaintext RTSP: the server token as HTTP Basic
-password (username is the agent id), with `?token=TOKEN` as the fallback.
+password (username is the agent id), with `?token=TOKEN` as the fallback. The
+token is checked on DESCRIBE, SETUP, and PLAY; an unauthenticated DESCRIBE is
+401 with the Basic challenge and no SDP.
 
 ### Clients
 

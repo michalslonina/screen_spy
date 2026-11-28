@@ -261,12 +261,29 @@ fn uri_token(uri: &str) -> Option<String> {
     crate::auth::token_from_query(uri)
 }
 
-/// Extract the playback token from an RTSP request: prefer the `Authorization:
-/// Basic` header (the password is the token; a client that sends only a user —
-/// empty password — has its user accepted as the token), then fall back to the
-/// `?token=` query parameter so the documented URL fallback keeps working.
-fn play_token(req: &RtspRequest) -> Option<String> {
+/// Extract the egress token from an RTSP player request (DESCRIBE, SETUP, or
+/// PLAY): prefer the `Authorization: Basic` header (the password is the token;
+/// a client that sends only a user — empty password — has its user accepted as
+/// the token), then fall back to the `?token=` query parameter so the
+/// documented URL fallback keeps working.
+fn egress_token(req: &RtspRequest) -> Option<String> {
     basic_auth_token(&req.headers).or_else(|| uri_token(&req.uri))
+}
+
+/// Consult the egress gate for a player request. One shared check for
+/// DESCRIBE/SETUP/PLAY: the token is drawn from the same Basic/`?token=`
+/// sources regardless of method, and the gate is skipped entirely when none is
+/// installed (open playback).
+async fn player_allowed(
+    gate: &Option<EgressGate>,
+    key: &StreamKey,
+    req: &RtspRequest,
+    peer: Option<SocketAddr>,
+) -> bool {
+    match gate.as_ref() {
+        Some(g) => g(key.clone(), egress_token(req), peer).await,
+        None => true,
+    }
 }
 
 /// Decode an `Authorization: Basic <base64(user:pass)>` header into the token it
@@ -510,20 +527,44 @@ where
                 None => sock.write_all(not_found(req.cseq).as_bytes()).await?,
             },
             // ── Player (egress) path: DESCRIBE → SETUP → PLAY ──
-            "DESCRIBE" => match key.as_ref().and_then(|k| playback.get_stream(k).ok()) {
-                Some(handle) => {
-                    // Advertise the stream's real codec (H.264 or H.265) so the
-                    // player decodes it correctly, plus an AAC track when the
-                    // publisher's cached config is present.
-                    let codec = stream_video_codec(&handle);
-                    let audio = aac_track(&handle);
-                    let sdp = build_sdp(codec, audio.as_ref());
-                    sock.write_all(describe_response(req.cseq, &req.uri, &sdp).as_bytes())
-                        .await?;
+            "DESCRIBE" => {
+                let Some(k) = key.as_ref() else {
+                    sock.write_all(not_found(req.cseq).as_bytes()).await?;
+                    continue;
+                };
+                // The SDP discloses tracks/codecs/layout, so gate DESCRIBE
+                // itself rather than only PLAY. A rejected DESCRIBE returns 401
+                // with an empty body (no `v=`/`m=` lines). Authorize *before*
+                // resolving the stream so 401-vs-404 cannot be used to probe
+                // which streams exist.
+                if !player_allowed(&gate, k, &req, peer).await {
+                    sock.write_all(unauthorized(req.cseq).as_bytes()).await?;
+                    continue;
                 }
-                None => sock.write_all(not_found(req.cseq).as_bytes()).await?,
-            },
+                let Ok(handle) = playback.get_stream(k) else {
+                    sock.write_all(not_found(req.cseq).as_bytes()).await?;
+                    continue;
+                };
+                // Advertise the stream's real codec (H.264 or H.265) so the
+                // player decodes it correctly, plus an AAC track when the
+                // publisher's cached config is present.
+                let codec = stream_video_codec(&handle);
+                let audio = aac_track(&handle);
+                let sdp = build_sdp(codec, audio.as_ref());
+                sock.write_all(describe_response(req.cseq, &req.uri, &sdp).as_bytes())
+                    .await?;
+            }
             "SETUP" => {
+                // Publisher SETUP (after ANNOUNCE) is ingress and is authorized
+                // at RECORD; player SETUP is egress and gated here.
+                if announce_key.is_none() {
+                    if let Some(k) = key.as_ref() {
+                        if !player_allowed(&gate, k, &req, peer).await {
+                            sock.write_all(unauthorized(req.cseq).as_bytes()).await?;
+                            continue;
+                        }
+                    }
+                }
                 // The URI's track parameter selects video (0/absent) or audio (1).
                 let track = track_id_from_uri(&req.uri);
                 // Audio may only be SETUP when it was advertised, i.e. an AAC
@@ -638,12 +679,9 @@ where
                 let live = key.filter(|k| playback.get_stream(k).is_ok());
                 match live {
                     Some(key) => {
-                        // Egress gate: per-app toggle + play token.
-                        let allowed = match gate.as_ref() {
-                            Some(g) => g(key.clone(), play_token(&req), peer).await,
-                            None => true,
-                        };
-                        if !allowed {
+                        // Egress gate: per-app toggle + play token. Defense in
+                        // depth alongside the DESCRIBE/SETUP gate.
+                        if !player_allowed(&gate, &key, &req, peer).await {
                             sock.write_all(unauthorized(req.cseq).as_bytes()).await?;
                             continue;
                         }
@@ -1347,7 +1385,7 @@ mod tests {
     }
 
     #[test]
-    fn play_token_prefers_basic_auth_over_the_query() {
+    fn egress_token_prefers_basic_auth_over_the_query() {
         use base64::Engine as _;
         let creds = BASE64.encode("u:pass");
         let req = RtspRequest {
@@ -1356,7 +1394,7 @@ mod tests {
             cseq: 1,
             headers: vec![header("Authorization", &format!("Basic {creds}"))],
         };
-        assert_eq!(play_token(&req).as_deref(), Some("pass"));
+        assert_eq!(egress_token(&req).as_deref(), Some("pass"));
 
         let query_only = RtspRequest {
             method: "PLAY".into(),
@@ -1364,7 +1402,7 @@ mod tests {
             cseq: 1,
             headers: vec![],
         };
-        assert_eq!(play_token(&query_only).as_deref(), Some("query-token"));
+        assert_eq!(egress_token(&query_only).as_deref(), Some("query-token"));
     }
 
     #[test]
@@ -1579,6 +1617,228 @@ mod tests {
             "plaintext RTSP reached the RTSPS handler"
         );
 
+        shutdown.cancel();
+        let _ = task.await;
+    }
+
+    // ── Gated DESCRIBE/SETUP (the fork change) ──────────────────────────────
+
+    /// A minimal egress gate: allow only the `cam` stream with the token
+    /// `sekret`. Mirrors the host's per-app toggle + token check.
+    fn test_gate(secret: &str) -> EgressGate {
+        let secret = secret.to_string();
+        Arc::new(move |key, token, _peer| {
+            let secret = secret.clone();
+            Box::pin(async move {
+                key.stream_id.as_str() == "cam" && token.as_deref() == Some(secret.as_str())
+            })
+        })
+    }
+
+    /// Start a gated plaintext RTSP server over a live `live/cam` stream that
+    /// has a cached AAC config, so DESCRIBE advertises both tracks.
+    async fn gated_rtsp_server() -> (
+        SocketAddr,
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<crate::Result<()>>,
+    ) {
+        use crate::frame::FrameFlags;
+
+        let engine = crate::Engine::builder()
+            .application(crate::AppSpec::new("live").gop_cache(8))
+            .build();
+        let handle = crate::PublishRegistry::start_publish(
+            engine.as_ref(),
+            &crate::StreamKey::new("live", "cam"),
+        )
+        .await
+        .unwrap();
+        let mut cfg =
+            MediaFrame::new_audio(0, bytes::Bytes::from_static(&[0x11, 0x90]), CodecId::AAC);
+        cfg.flags |= FrameFlags::CONFIG;
+        handle.publish_frame(cfg).unwrap();
+
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = probe.local_addr().unwrap();
+        drop(probe);
+
+        let rtsp = RtspServer::new(
+            engine.clone(),
+            crate::inbound::IngestContext::new(engine.clone()),
+            bind,
+        )
+        .with_gate(test_gate("sekret"));
+        let shutdown = CancellationToken::new();
+        let run_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move { rtsp.run(run_shutdown).await });
+
+        let mut up = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(bind).await.is_ok() {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(up, "gated rtsp listener did not bind");
+        (bind, shutdown, task)
+    }
+
+    /// Read one RTSP response (head + any `Content-Length` body) from `sock`.
+    async fn read_rtsp_response(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return String::from_utf8_lossy(&out).into_owned();
+            }
+            out.extend_from_slice(&buf[..n]);
+            if let Some(pos) = find_double_crlf(&out) {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&out[..header_end]);
+        let want = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while out.len() < header_end + want {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Open one connection and send `requests`, reading one response each.
+    async fn rtsp_conversation(bind: SocketAddr, requests: &[&str]) -> Vec<String> {
+        use tokio::io::AsyncWriteExt;
+        let mut sock = tokio::net::TcpStream::connect(bind).await.unwrap();
+        let mut responses = Vec::with_capacity(requests.len());
+        for req in requests {
+            sock.write_all(req.as_bytes()).await.unwrap();
+            responses.push(read_rtsp_response(&mut sock).await);
+        }
+        responses
+    }
+
+    async fn rtsp_exchange(bind: SocketAddr, req: &str) -> String {
+        rtsp_conversation(bind, &[req])
+            .await
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn describe_without_credentials_is_401_and_leaks_no_sdp() {
+        let (bind, shutdown, task) = gated_rtsp_server().await;
+        let resp = rtsp_exchange(
+            bind,
+            "DESCRIBE rtsp://127.0.0.1/live/cam RTSP/1.0\r\n\
+             CSeq: 1\r\nAccept: application/sdp\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("RTSP/1.0 401"), "unexpected: {resp}");
+        assert!(
+            resp.contains("WWW-Authenticate: Basic realm=\"screen-spy\""),
+            "missing Basic challenge: {resp}"
+        );
+        for leaked in ["v=", "m=video", "m=audio", "a=rtpmap"] {
+            assert!(!resp.contains(leaked), "leaked {leaked}: {resp}");
+        }
+        shutdown.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn describe_with_wrong_token_is_401() {
+        let (bind, shutdown, task) = gated_rtsp_server().await;
+        let resp = rtsp_exchange(
+            bind,
+            "DESCRIBE rtsp://127.0.0.1/live/cam?token=wrong RTSP/1.0\r\n\
+             CSeq: 1\r\nAccept: application/sdp\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("RTSP/1.0 401"), "unexpected: {resp}");
+        assert!(!resp.contains("m=video"), "leaked SDP: {resp}");
+        shutdown.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn describe_with_right_token_returns_both_tracks() {
+        use base64::Engine as _;
+        let (bind, shutdown, task) = gated_rtsp_server().await;
+        let creds = BASE64.encode("cam:sekret");
+        let req = format!(
+            "DESCRIBE rtsp://127.0.0.1/live/cam RTSP/1.0\r\n\
+             CSeq: 1\r\nAccept: application/sdp\r\nAuthorization: Basic {creds}\r\n\r\n"
+        );
+        let resp = rtsp_exchange(bind, &req).await;
+        assert!(resp.starts_with("RTSP/1.0 200"), "unexpected: {resp}");
+        assert!(resp.contains("m=video"), "no video track: {resp}");
+        assert!(resp.contains("m=audio"), "no audio track: {resp}");
+        assert!(
+            resp.contains("a=rtpmap:97 MPEG4-GENERIC"),
+            "no AAC rtpmap: {resp}"
+        );
+        shutdown.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn setup_without_credentials_is_401() {
+        let (bind, shutdown, task) = gated_rtsp_server().await;
+        let resp = rtsp_exchange(
+            bind,
+            "SETUP rtsp://127.0.0.1/live/cam/streamid=0 RTSP/1.0\r\n\
+             CSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("RTSP/1.0 401"), "unexpected: {resp}");
+        assert!(
+            resp.contains("WWW-Authenticate: Basic realm=\"screen-spy\""),
+            "missing Basic challenge: {resp}"
+        );
+        shutdown.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn publisher_setup_after_announce_is_not_gated() {
+        let (bind, shutdown, task) = gated_rtsp_server().await;
+        let responses = rtsp_conversation(
+            bind,
+            &[
+                "ANNOUNCE rtsp://127.0.0.1/live/cam RTSP/1.0\r\n\
+                 CSeq: 1\r\nContent-Length: 0\r\n\r\n",
+                "SETUP rtsp://127.0.0.1/live/cam/streamid=0 RTSP/1.0\r\n\
+                 CSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1;mode=record\r\n\r\n",
+            ],
+        )
+        .await;
+        assert!(
+            responses[0].starts_with("RTSP/1.0 200"),
+            "unexpected ANNOUNCE: {}",
+            responses[0]
+        );
+        assert!(
+            responses[1].starts_with("RTSP/1.0 200"),
+            "publisher SETUP was gated: {}",
+            responses[1]
+        );
         shutdown.cancel();
         let _ = task.await;
     }

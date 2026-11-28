@@ -582,6 +582,62 @@ check_rtsp_denied() {
 check_rtsp_denied unauthenticated "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT"
 check_rtsp_denied wrong-token "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT?token=not-the-token"
 
+# raw_rtsp <port> <request> — send one RTSP request over a raw TCP connection
+# and print the full response (head + any Content-Length body). The DESCRIBE
+# gate is observed directly here: 401 status, the Basic challenge, and no SDP.
+raw_rtsp() {
+  local port=$1 path=$2
+  python3 - "$port" "$path" <<'PY'
+import socket, sys
+port, path = int(sys.argv[1]), sys.argv[2]
+req = ("DESCRIBE rtsp://127.0.0.1:%d%s RTSP/1.0\r\n"
+       "CSeq: 1\r\nAccept: application/sdp\r\n\r\n") % (port, path)
+s = socket.create_connection(("127.0.0.1", port), timeout=8)
+try:
+    s.settimeout(5)
+    s.sendall(req.encode())
+    data = b""
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+        i = data.find(b"\r\n\r\n")
+        if i >= 0:
+            head = data[:i].decode("latin-1")
+            clen = 0
+            for line in head.split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    clen = int(line.split(":", 1)[1].strip())
+            if len(data) >= i + 4 + clen:
+                break
+    sys.stdout.write(data.decode("utf-8", "replace"))
+finally:
+    s.close()
+PY
+}
+
+# check_rtsp_describe_denied <label> <path> — an unauthenticated/wrong-token
+# DESCRIBE must be 401 with the Basic challenge and an empty body (no SDP).
+check_rtsp_describe_denied() {
+  local label=$1 path=$2
+  capture "rtsp DESCRIBE denied probe ($label)" raw_rtsp "$RTSP_PORT" "$path"
+  local body=$CAPTURE_OUT
+  local code
+  code=$(printf '%s' "$body" | awk 'NR==1 && /^RTSP\/1\.0 / { print $2 }')
+  if [ "$code" = 401 ] \
+     && printf '%s' "$body" | grep -q 'WWW-Authenticate: Basic realm="screen-spy"' \
+     && ! printf '%s' "$body" | grep -Eq 'm=video|m=audio|a=rtpmap'; then
+    record "rtsp-describe-$label" PASS "401 + Basic challenge, no SDP body"
+  else
+    record "rtsp-describe-$label" FAIL \
+      "code=[$code] body=[$(printf '%s' "$body" | tr '\r\n' ' ' | head -c 200)]"
+  fi
+}
+
+check_rtsp_describe_denied unauthenticated "/live/$AGENT"
+check_rtsp_describe_denied wrong-token "/live/$AGENT?token=not-the-token"
+
 capture "rtsp egress probe" timeout 15 \
   ffprobe -v error -rtsp_transport tcp \
   -i "rtsp://$AGENT:$SECRET@127.0.0.1:$RTSP_PORT/live/$AGENT" \

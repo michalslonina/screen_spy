@@ -325,7 +325,9 @@ Playback:
   the publisher sends audio). Playback requires the server token as HTTP Basic
   auth — username is the agent id, password is the token — and
   `?token=TOKEN` is the documented fallback for clients that cannot send Basic
-  auth (ffmpeg and Home Assistant send Basic automatically). The vendored
+  auth (ffmpeg and Home Assistant send Basic automatically). The token is
+  enforced on DESCRIBE, SETUP, and PLAY; an unauthenticated DESCRIBE gets a 401
+  with the Basic challenge and no SDP. The vendored
   arcly-stream fork carries the AAC track as RFC 3640 AAC-hbr over
   TCP-interleaved or UDP transport; RTSP *ingest* still drops AAC.
 - `GET /api/agents/{id}/media` (auth) returns `hls_url`, `rtsp_url`,
@@ -356,7 +358,8 @@ the API returns a relative HLS path and derives the RTSP host from the request.
 Ports 1935/8554 and the HLS route serve live media — firewall them to the
 LAN/VPN. HLS and RTSP playback both require the server token: HLS embeds it in
 the path (browser media elements cannot send auth), and RTSP takes it as Basic
-auth userinfo (password, or the username alone) with `?token=` as a fallback.
+auth userinfo (password, or the username alone) with `?token=` as a fallback,
+enforced on DESCRIBE, SETUP, and PLAY.
 
 ### Encrypted media: RTMPS ingest and RTSPS egress
 
@@ -376,7 +379,8 @@ in [docs/media-tls.md](docs/media-tls.md).
   agent's publisher just works.
 - Egress: RTSPS is reachable at
   `rtsps://AGENT_ID:TOKEN@SERVER:<rtsps_port>/live/AGENT_ID` with the same Basic
-  auth as plaintext RTSP. **ffmpeg has no `rtsps` protocol**, so Home
+  auth as plaintext RTSP, checked on DESCRIBE, SETUP, and PLAY. **ffmpeg has no
+  `rtsps` protocol**, so Home
   Assistant's Generic Camera and ONVIF integrations (both ffmpeg-based) cannot
   play RTSPS; VLC and other RTSP players that speak RTSP-over-TLS can. The
   `rtsp_url` advertised by `GET /api/agents/{id}/media` and ONVIF
