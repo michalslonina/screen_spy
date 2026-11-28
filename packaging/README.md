@@ -59,6 +59,11 @@ packaging/<format>/build-<format>.sh \
 
 One invocation per package; the workflow matrixes over `server`, `cli`, `agent`.
 
+The RPM build splits the version pair (`0.1.0~git<sha>` → `Version: 0.1.0`,
+`Release: 0.git<sha>`), because RPM has no `~`. `screen-spy-agent` requires
+`ffmpeg`, which on Fedora comes from RPM Fusion — stock Fedora only ships
+`ffmpeg-free`, and that cannot encode the H.264 the live view uses.
+
 ## Version scheme
 
 A tag `vX.Y.Z` names the release `X.Y.Z`; an untagged build is
