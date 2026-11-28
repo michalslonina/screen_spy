@@ -90,11 +90,26 @@ for b in screen-spy-server screen-spy screen-spy-agent; do
     echo "glibc-floor $b: $(objdump -T /usr/bin/$b | grep -o 'GLIBC_[0-9]\+\.[0-9]\+' | cut -d_ -f2 | sort -Vu | tail -1)"
 done
 
-# Purge the server package and confirm its data dir and conffile survive.
+# Pin the data-safety guarantee. dpkg keeps conffiles on a plain remove and
+# never removes a non-empty directory, so seed a real data file first: it must
+# survive both a remove and a purge, while the conffile must survive a remove
+# and be deleted by a purge (purge removing conffiles is correct behaviour).
+mkdir -p /var/lib/screen-spy/hls
+echo "verify segment" > /var/lib/screen-spy/hls/seg00001.ts
+
+apt-get remove -y -qq screen-spy-server >/dev/null
+[ -f /etc/screen-spy/server.toml ] || { echo "FAIL: plain remove deleted the conffile" >&2; exit 1; }
+[ -f /var/lib/screen-spy/hls/seg00001.ts ] || { echo "FAIL: plain remove deleted data under /var/lib/screen-spy" >&2; exit 1; }
+[ -d /var/lib/screen-spy ] || { echo "FAIL: plain remove deleted /var/lib/screen-spy" >&2; exit 1; }
+echo "ok: deb/$VERIFY_IMAGE plain remove keeps conffile and data"
+
+apt-get install -y -qq /pkg/screen-spy-server_*.deb >/dev/null
+
 apt-get purge -y -qq screen-spy-server >/dev/null
-[ -d /var/lib/screen-spy ] || { echo "FAIL: /var/lib/screen-spy removed by purge" >&2; exit 1; }
-[ -f /etc/screen-spy/server.toml ] || { echo "FAIL: conffile /etc/screen-spy/server.toml removed by purge" >&2; exit 1; }
-echo "ok: deb/$VERIFY_IMAGE purge keeps /var/lib/screen-spy and server.toml"
+[ -f /etc/screen-spy/server.toml ] && { echo "FAIL: purge kept the conffile (purge must remove it)" >&2; exit 1; }
+[ -f /var/lib/screen-spy/hls/seg00001.ts ] || { echo "FAIL: purge deleted data under /var/lib/screen-spy" >&2; exit 1; }
+[ -d /var/lib/screen-spy ] || { echo "FAIL: purge deleted /var/lib/screen-spy" >&2; exit 1; }
+echo "ok: deb/$VERIFY_IMAGE purge keeps data and removes the conffile"
 EOF
     ;;
 
@@ -142,10 +157,15 @@ for b in screen-spy-server screen-spy screen-spy-agent; do
     echo "glibc-floor $b: $(objdump -T /usr/bin/$b | grep -o 'GLIBC_[0-9]\+\.[0-9]\+' | cut -d_ -f2 | sort -Vu | tail -1)"
 done
 
-# Erase the server package and confirm its data dir is recreated and kept.
+# Pin the data-safety guarantee: rpm never removes a non-empty directory, so
+# seed a real data file and confirm it (and the directory) survive erase.
+mkdir -p /var/lib/screen-spy/hls
+echo "verify segment" > /var/lib/screen-spy/hls/seg00001.ts
+
 dnf remove -y -q screen-spy-server >/dev/null
-[ -d /var/lib/screen-spy ] || { echo "FAIL: /var/lib/screen-spy removed by dnf remove" >&2; exit 1; }
-echo "ok: rpm/$VERIFY_IMAGE dnf remove keeps /var/lib/screen-spy"
+[ -f /var/lib/screen-spy/hls/seg00001.ts ] || { echo "FAIL: dnf remove deleted data under /var/lib/screen-spy" >&2; exit 1; }
+[ -d /var/lib/screen-spy ] || { echo "FAIL: dnf remove deleted /var/lib/screen-spy" >&2; exit 1; }
+echo "ok: rpm/$VERIFY_IMAGE dnf remove keeps /var/lib/screen-spy and its data"
 EOF
     ;;
 

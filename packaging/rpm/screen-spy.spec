@@ -128,17 +128,10 @@ fi
 exit 0
 
 %postun
-# After erase, drop the removed unit from systemd's view, and recreate the
-# (now empty) data dir that rpm removed along with the package: the daemon's
-# data directory is never deleted by these scripts, so it must survive an
-# uninstall. A non-empty dir is never removed by rpm in the first place.
+# After erase, drop the removed unit from systemd's view. Data
+# (/var/lib/screen-spy) is deliberately not touched: rpm never removes a
+# non-empty directory, and removing an empty one is not data loss.
 if [ "$1" -eq 0 ]; then
-    if [ ! -d /var/lib/screen-spy ]; then
-        install -d -m750 /var/lib/screen-spy
-        if getent passwd screen-spy >/dev/null 2>&1; then
-            chown -R screen-spy:screen-spy /var/lib/screen-spy 2>/dev/null || :
-        fi
-    fi
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || :
     fi
