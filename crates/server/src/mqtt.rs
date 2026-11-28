@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
+use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
 use screen_spy_proto::{
     AgentSummary, Command, UiEvent, DEFAULT_LIVE_AUDIO, DEFAULT_LIVE_FPS,
     DEFAULT_LIVE_JPEG_QUALITY, DEFAULT_LIVE_MAX_WIDTH, DEFAULT_MEDIA_AUDIO,
@@ -74,14 +74,29 @@ pub struct RumqttSink {
     eventloop: AsyncMutex<rumqttc::EventLoop>,
 }
 
+/// Build the `MqttOptions` for a connection, including the TLS transport when
+/// `[mqtt].tls` is set. Split out so the transport can be built (and tested)
+/// without opening a socket.
+fn build_options(cfg: &MqttConfig) -> Result<MqttOptions> {
+    cfg.validate()?;
+    let mut options = MqttOptions::new(cfg.client_id.clone(), cfg.host.clone(), cfg.port);
+    options.set_keep_alive(Duration::from_secs(30));
+    options.set_max_packet_size(MAX_INCOMING_PACKET_SIZE, MAX_OUTGOING_PACKET_SIZE);
+    if !cfg.username.is_empty() {
+        options.set_credentials(cfg.username.clone(), cfg.password.clone());
+    }
+    if cfg.tls {
+        let client_config = crate::tls::build_mqtt_client_config(cfg)?;
+        options.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(
+            client_config,
+        )));
+    }
+    Ok(options)
+}
+
 impl RumqttSink {
     pub async fn connect(cfg: &MqttConfig) -> Result<Self> {
-        let mut options = MqttOptions::new(cfg.client_id.clone(), cfg.host.clone(), cfg.port);
-        options.set_keep_alive(Duration::from_secs(30));
-        options.set_max_packet_size(MAX_INCOMING_PACKET_SIZE, MAX_OUTGOING_PACKET_SIZE);
-        if !cfg.username.is_empty() {
-            options.set_credentials(cfg.username.clone(), cfg.password.clone());
-        }
+        let options = build_options(cfg)?;
         let (client, eventloop) = AsyncClient::new(options, 64);
         Ok(Self {
             client,
@@ -1763,6 +1778,31 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "test-support")]
+    #[cfg_attr(test, test)]
+    fn mqtt_transport_builder_accepts_ca_signed_client_pair() {
+        let dir = std::env::temp_dir().join(format!(
+            "screen-spy-mqtt-tls-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pki = crate::tls::test_support::generate(&dir, &["localhost"]).unwrap();
+        let cfg = MqttConfig {
+            tls: true,
+            ca_file: Some(pki.ca_cert.clone()),
+            client_cert: Some(pki.client_cert.clone()),
+            client_key: Some(pki.client_key.clone()),
+            ..MqttConfig::default()
+        };
+        let options =
+            super::build_options(&cfg).expect("TLS transport builder should accept the pair");
+        drop(options);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "test-support")]
     pub(crate) fn cases() -> Vec<(&'static str, fn())> {
         vec![
             (
@@ -1801,6 +1841,10 @@ pub(crate) mod tests {
             (
                 "media_start_guard_flags_rtmps_wildcard_binds",
                 media_start_guard_flags_rtmps_wildcard_binds,
+            ),
+            (
+                "mqtt_transport_builder_accepts_ca_signed_client_pair",
+                mqtt_transport_builder_accepts_ca_signed_client_pair,
             ),
         ]
     }

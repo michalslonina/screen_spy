@@ -11,6 +11,7 @@
 #     scripts/media-tls-e2e.sh      RTMPS ingest + RTSPS egress, no downgrade
 #     scripts/tls-e2e.sh            HTTPS/mTLS control plane, wss agents, HLS
 #     scripts/ha-mqtt-e2e.sh        Home Assistant MQTT bridge + test broker
+#     scripts/mqtt-tls-e2e.sh       MQTT bridge TLS + optional mTLS
 #     scripts/onvif-e2e.sh          ONVIF discovery + SOAP + RTSP playback
 # They bind high ports on 127.0.0.1, drive real ffmpeg/ffprobe/curl/openssl,
 # and build the release binaries themselves.
@@ -153,6 +154,10 @@ jobs:
       - name: scripts/ha-mqtt-e2e.sh
         timeout-minutes: 25
         run: bash scripts/ha-mqtt-e2e.sh
+
+      - name: scripts/mqtt-tls-e2e.sh
+        timeout-minutes: 25
+        run: bash scripts/mqtt-tls-e2e.sh
 
       - name: scripts/onvif-e2e.sh
         timeout-minutes: 25

@@ -206,6 +206,7 @@ client_id = "screen-spy-server"
 discovery_prefix = "homeassistant"
 base_topic = "screen-spy"
 snapshot_interval_secs = 0
+tls = false                # mqtts://; ca_file/client_cert/client_key in docs/mqtt-tls.md
 
 [media]                    # off by default; see "Live media" below
 enabled = false
@@ -485,6 +486,8 @@ RTSP URL ffprobe reads as exactly one H.264 and one AAC.
   not exposed through MQTT. The browser live view is WebSocket JPEG/PCM. The
   `[onvif]` device exposes live RTSP to ONVIF clients but no ONVIF events
   (motion, tamper), PTZ, analytics, or recording search.
+- MQTT is plaintext unless `[mqtt].tls` is set (see `docs/mqtt-tls.md`); the
+  control-plane `[tls]` block does not cover MQTT.
 - The ONVIF device uses WS-Discovery UDP 3702 (fixed by the protocol) and its
   own SOAP HTTP port; both must be reachable from the client, and
   `public_base_url` should be set on a multi-homed host so probe replies

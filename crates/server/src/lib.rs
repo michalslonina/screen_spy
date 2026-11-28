@@ -17,7 +17,7 @@ pub use config::{ClientAuth, MqttConfig, OnvifConfig, TlsConfig, TlsVersion};
 pub use hub::Hub;
 pub use routes::build_router;
 pub use screen_spy_media::{MediaConfig, MediaInfo, MediaPlane};
-pub use tls::{build_media_server_config, build_server_config};
+pub use tls::{build_media_server_config, build_mqtt_client_config, build_server_config};
 
 #[cfg(feature = "test-support")]
 pub fn test_cases() -> Vec<(&'static str, fn())> {

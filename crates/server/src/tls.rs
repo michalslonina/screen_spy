@@ -10,9 +10,9 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
+use rustls::{ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion};
 
-use crate::config::{ClientAuth, TlsConfig, TlsVersion};
+use crate::config::{ClientAuth, MqttConfig, TlsConfig, TlsVersion};
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -134,6 +134,67 @@ pub fn build_media_server_config(cfg: &TlsConfig) -> Result<Arc<ServerConfig>> {
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("installing the media TLS certificate and key")?;
+    Ok(Arc::new(config))
+}
+
+/// Build a rustls **client** configuration for the MQTT bridge from `[mqtt]`.
+///
+/// `mqtt.ca_file`, when set, *replaces* the system trust store; otherwise the
+/// platform trust store is loaded via `rustls-native-certs`. `client_cert` +
+/// `client_key` enable mTLS. Fatal on a missing or invalid file, so a
+/// misconfigured bridge never silently falls back to plaintext. The caller is
+/// responsible for having run [`MqttConfig::validate`] first.
+pub fn build_mqtt_client_config(cfg: &MqttConfig) -> Result<Arc<ClientConfig>> {
+    let provider = provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .context("selecting the MQTT TLS protocol versions")?;
+
+    let roots = match cfg.ca_file.as_deref() {
+        Some(ca_file) => {
+            let mut roots = RootCertStore::empty();
+            let (added, ignored) = roots.add_parsable_certificates(
+                load_certificates(ca_file)
+                    .with_context(|| format!("reading mqtt.ca_file {}", ca_file.display()))?,
+            );
+            if added == 0 {
+                bail!(
+                    "no usable CA certificates in mqtt.ca_file {} ({ignored} ignored)",
+                    ca_file.display()
+                );
+            }
+            roots
+        }
+        None => {
+            let loaded = rustls_native_certs::load_native_certs();
+            if loaded.certs.is_empty() {
+                bail!(
+                    "mqtt.tls = true but no system CA certificates were found \
+                     (set mqtt.ca_file or install system roots)"
+                );
+            }
+            let mut roots = RootCertStore::empty();
+            let (added, _ignored) = roots.add_parsable_certificates(loaded.certs);
+            if added == 0 {
+                bail!("no usable system CA certificates; set mqtt.ca_file");
+            }
+            roots
+        }
+    };
+    let builder = builder.with_root_certificates(roots);
+
+    let config = match (cfg.client_cert.as_deref(), cfg.client_key.as_deref()) {
+        (Some(cert_file), Some(key_file)) => {
+            let certs = load_certificates(cert_file)
+                .with_context(|| format!("reading mqtt.client_cert {}", cert_file.display()))?;
+            let key = load_private_key(key_file)
+                .with_context(|| format!("reading mqtt.client_key {}", key_file.display()))?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .context("installing the MQTT client certificate and key")?
+        }
+        _ => builder.with_no_client_auth(),
+    };
     Ok(Arc::new(config))
 }
 

@@ -3285,6 +3285,7 @@ dependencies = [
  "rcgen",
  "rumqttc",
  "rustls",
+ "rustls-native-certs",
  "rustls-pemfile",
  "rustls-pki-types",
  "screen-spy-common",
@@ -3306,6 +3307,7 @@ dependencies = [
 name = "screen-spy-tests"
 version = "0.1.0"
 dependencies = [
+ "rustls",
  "screen-spy-agent",
  "screen-spy-cli",
  "screen-spy-media",

@@ -13,7 +13,9 @@ pub const DEFAULT_BASE_TOPIC: &str = "screen-spy";
 pub const DEFAULT_ONVIF_BIND: &str = "0.0.0.0:8080";
 
 /// Home Assistant MQTT bridge settings. Disabled by default; the server runs
-/// normally when the broker is unreachable.
+/// normally when the broker is unreachable. `tls = false` (the default) keeps
+/// the existing plaintext path; see [`MqttConfig::validate`] for the rules
+/// around the optional TLS keys.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MqttConfig {
@@ -28,6 +30,17 @@ pub struct MqttConfig {
     /// Interval between automatic stills published to the camera entity.
     /// `0` disables periodic stills.
     pub snapshot_interval_secs: u64,
+    /// Connect over MQTT TLS (`mqtts`). `false` keeps plaintext MQTT.
+    pub tls: bool,
+    /// Optional private CA (PEM) used to verify the broker. When set it
+    /// *replaces* the system trust store; when unset the system trust store is
+    /// used.
+    pub ca_file: Option<PathBuf>,
+    /// Optional client certificate for brokers that require mTLS. Requires
+    /// `client_key`.
+    pub client_cert: Option<PathBuf>,
+    /// Optional client private key for `client_cert`.
+    pub client_key: Option<PathBuf>,
 }
 
 impl Default for MqttConfig {
@@ -42,6 +55,10 @@ impl Default for MqttConfig {
             discovery_prefix: DEFAULT_DISCOVERY_PREFIX.to_string(),
             base_topic: DEFAULT_BASE_TOPIC.to_string(),
             snapshot_interval_secs: 0,
+            tls: false,
+            ca_file: None,
+            client_cert: None,
+            client_key: None,
         }
     }
 }
@@ -49,6 +66,30 @@ impl Default for MqttConfig {
 impl MqttConfig {
     pub fn broker_address(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// Structural validation. File contents are checked when the client TLS
+    /// configuration is built ([`crate::tls::build_mqtt_client_config`]), so a
+    /// missing `ca_file`/`client_cert`/`client_key` fails at startup with the
+    /// key named rather than being deferred to the reconnect loop.
+    pub fn validate(&self) -> Result<()> {
+        if !self.tls {
+            if self.ca_file.is_some() {
+                bail!("mqtt.ca_file is set but mqtt.tls = false");
+            }
+            if self.client_cert.is_some() {
+                bail!("mqtt.client_cert is set but mqtt.tls = false");
+            }
+            if self.client_key.is_some() {
+                bail!("mqtt.client_key is set but mqtt.tls = false");
+            }
+        }
+        match (&self.client_cert, &self.client_key) {
+            (Some(_), None) => bail!("mqtt.client_cert is set but mqtt.client_key is missing"),
+            (None, Some(_)) => bail!("mqtt.client_key is set but mqtt.client_cert is missing"),
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Full `[mqtt]` table for `server.toml`. Credentials are intentionally
@@ -65,6 +106,10 @@ client_id = "screen-spy-server"
 discovery_prefix = "homeassistant"
 base_topic = "screen-spy"
 snapshot_interval_secs = 0
+tls = false
+# ca_file = "/etc/screen-spy/mqtt-ca.crt"          # verify the broker; replaces system roots
+# client_cert = "/etc/screen-spy/mqtt-client.crt"  # optional mTLS
+# client_key = "/etc/screen-spy/mqtt-client.key"
 "#
     }
 }
@@ -228,6 +273,110 @@ snapshot_interval_secs = 30
         assert_eq!(cfg.port, 1883);
         assert_eq!(cfg.client_id, DEFAULT_MQTT_CLIENT_ID);
         assert_eq!(cfg.snapshot_interval_secs, 30);
+        assert!(!cfg.tls);
+        assert!(cfg.ca_file.is_none());
+        assert!(cfg.client_cert.is_none());
+        assert!(cfg.client_key.is_none());
+    }
+
+    #[cfg_attr(test, test)]
+    fn mqtt_tls_config_parses_and_roundtrips() {
+        let cfg: MqttConfig = toml::from_str(
+            r#"
+enabled = true
+tls = true
+ca_file = "/srv/tls/mqtt-ca.crt"
+client_cert = "/srv/tls/mqtt-client.crt"
+client_key = "/srv/tls/mqtt-client.key"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.tls);
+        assert_eq!(
+            cfg.ca_file.as_deref(),
+            Some(std::path::Path::new("/srv/tls/mqtt-ca.crt"))
+        );
+        assert!(cfg.validate().is_ok());
+
+        let text = toml::to_string(&cfg).unwrap();
+        let back: MqttConfig = toml::from_str(&text).unwrap();
+        assert_eq!(cfg, back);
+        assert!(MqttConfig::example_toml().contains("tls = false"));
+    }
+
+    #[cfg_attr(test, test)]
+    fn mqtt_tls_validation_names_the_right_key() {
+        // tls = false with any TLS path set is a config error.
+        let cases = [
+            (
+                "ca_file",
+                MqttConfig {
+                    ca_file: Some(PathBuf::from("ca.crt")),
+                    ..MqttConfig::default()
+                },
+            ),
+            (
+                "client_cert",
+                MqttConfig {
+                    client_cert: Some(PathBuf::from("client.crt")),
+                    ..MqttConfig::default()
+                },
+            ),
+            (
+                "client_key",
+                MqttConfig {
+                    client_key: Some(PathBuf::from("client.key")),
+                    ..MqttConfig::default()
+                },
+            ),
+        ];
+        for (key, cfg) in cases {
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                format!("{err:#}").contains(&format!("mqtt.{key}")),
+                "error for {key} should name mqtt.{key}: {err:#}"
+            );
+        }
+
+        // client_cert xor client_key.
+        let cert_only = MqttConfig {
+            tls: true,
+            client_cert: Some(PathBuf::from("client.crt")),
+            ..MqttConfig::default()
+        };
+        let err = cert_only.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mqtt.client_key"),
+            "cert-only error should name the missing mqtt.client_key: {err:#}"
+        );
+
+        let key_only = MqttConfig {
+            tls: true,
+            client_key: Some(PathBuf::from("client.key")),
+            ..MqttConfig::default()
+        };
+        let err = key_only.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mqtt.client_cert"),
+            "key-only error should name the missing mqtt.client_cert: {err:#}"
+        );
+
+        // Valid combinations.
+        assert!(MqttConfig {
+            tls: true,
+            ..MqttConfig::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(MqttConfig {
+            tls: true,
+            ca_file: Some(PathBuf::from("ca.crt")),
+            client_cert: Some(PathBuf::from("client.crt")),
+            client_key: Some(PathBuf::from("client.key")),
+            ..MqttConfig::default()
+        }
+        .validate()
+        .is_ok());
     }
 
     #[cfg_attr(test, test)]
@@ -364,6 +513,14 @@ min_version = "1.3"
             (
                 "mqtt_config_parses_partial_table",
                 mqtt_config_parses_partial_table,
+            ),
+            (
+                "mqtt_tls_config_parses_and_roundtrips",
+                mqtt_tls_config_parses_and_roundtrips,
+            ),
+            (
+                "mqtt_tls_validation_names_the_right_key",
+                mqtt_tls_validation_names_the_right_key,
             ),
             (
                 "tls_defaults_are_disabled_and_client_auth_is_implied",

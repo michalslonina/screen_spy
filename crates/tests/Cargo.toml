@@ -26,3 +26,11 @@ screen-spy-media = { workspace = true, features = ["test-support"] }
 screen-spy-agent = { workspace = true, features = ["test-support"] }
 screen-spy-server = { workspace = true, features = ["test-support"] }
 screen-spy-cli = { workspace = true, features = ["test-support"] }
+# The test-only `mqtt-broker` binary serves the optional TLS listener itself
+# (the gate generates the CA-signed server certificate with `screen-spy pki`).
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }

@@ -8,8 +8,8 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use screen_spy_server::{
-    build_media_server_config, build_router, build_server_config, mqtt, onvif, ClientAuth, Hub,
-    MediaConfig, MediaPlane, MqttConfig, OnvifConfig, TlsConfig,
+    build_media_server_config, build_mqtt_client_config, build_router, build_server_config, mqtt,
+    onvif, ClientAuth, Hub, MediaConfig, MediaPlane, MqttConfig, OnvifConfig, TlsConfig,
 };
 
 const DEFAULT_BIND: &str = "0.0.0.0:8787";
@@ -146,7 +146,13 @@ fn real_main() -> Result<()> {
     let tls = file_cfg.tls.clone();
     let onvif = file_cfg.onvif.clone();
     tls.validate()?;
+    mqtt.validate()?;
     onvif.validate()?;
+    // A missing or invalid `[mqtt]` ca/cert/key file is a startup error, not a
+    // silent retry loop: build the client TLS configuration once up front.
+    if mqtt.enabled && mqtt.tls {
+        build_mqtt_client_config(&mqtt).context("building [mqtt] TLS configuration")?;
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(

@@ -27,8 +27,35 @@ sudo systemctl restart mosquitto
 
 Add the broker to Home Assistant under Settings → Devices & Services → MQTT
 (broker host, port, and the credentials above). Keep the broker on the same
-trusted LAN or VPN as the server. The bridge speaks plain MQTT; terminate TLS
-at the broker/VPN if traffic crosses an untrusted network.
+trusted LAN or VPN as the server. The bridge speaks plain MQTT by default; set
+`[mqtt].tls = true` for `mqtts://` (see [mqtt-tls.md](mqtt-tls.md)).
+
+TLS listener with a private CA:
+
+```conf
+# /etc/mosquitto/conf.d/screen-spy-tls.conf
+listener 8883
+allow_anonymous false
+password_file /etc/mosquitto/passwd
+cafile   /etc/mosquitto/ca.crt
+certfile /etc/mosquitto/server.crt
+keyfile  /etc/mosquitto/server.key
+```
+
+mTLS (broker requires a client certificate):
+
+```conf
+listener 8884
+allow_anonymous false
+password_file /etc/mosquitto/passwd
+cafile      /etc/mosquitto/ca.crt
+certfile    /etc/mosquitto/server.crt
+keyfile     /etc/mosquitto/server.key
+require_certificate true
+```
+
+Matching `[mqtt]` keys are in [mqtt-tls.md](mqtt-tls.md); the broker
+certificate must carry `[mqtt].host` as a SAN (IP SAN for an IP literal).
 
 ## Server configuration
 
@@ -45,6 +72,10 @@ client_id = "screen-spy-server"
 discovery_prefix = "homeassistant"
 base_topic = "screen-spy"
 snapshot_interval_secs = 0
+tls = false
+# ca_file = "/etc/screen-spy/mqtt-ca.crt"          # verify the broker; replaces system roots
+# client_cert = "/etc/screen-spy/mqtt-client.crt"  # optional mTLS
+# client_key = "/etc/screen-spy/mqtt-client.key"
 ```
 
 | Key | Default | Meaning |
@@ -56,8 +87,12 @@ snapshot_interval_secs = 0
 | `discovery_prefix` | `homeassistant` | Home Assistant discovery prefix |
 | `base_topic` | `screen-spy` | Root for agent topics |
 | `snapshot_interval_secs` | `0` | Periodic still interval; `0` disables automatic stills |
+| `tls` | `false` | Connect over `mqtts://`; `false` keeps plaintext MQTT |
+| `ca_file` | unset | Private CA (PEM) that verifies the broker; replaces the system trust store |
+| `client_cert` / `client_key` | unset | Client certificate + key for brokers that require mTLS |
 
-The server logs only the broker host and port, never the username or password.
+The server logs only the broker host, port, and discovery prefix — never the
+username, password, client key, or server token.
 
 Topics per agent, with `base = <base_topic>/<agent_id>`:
 
@@ -263,11 +298,12 @@ front that supplies the client identity.
 
 ## Security
 
-- Run the MQTT broker on a trusted LAN or VPN. The bridge uses plain MQTT
-  without TLS; use a VPN or a TLS-terminating broker for untrusted links.
+- Run the MQTT broker on a trusted LAN or VPN. The bridge uses plain MQTT by
+  default; set `[mqtt].tls = true` (and `ca_file` for a private CA) so the
+  password and payloads are encrypted, or use a VPN/TLS-terminating broker.
 - The screen-spy bearer token stays in the agent and server configs. The MQTT
   username/password stay in `server.toml`; neither appears in discovery, state,
-  or logs.
+  or logs (the bridge never logs the password, client key, or token).
 - Media publish tokens are minted per start and sent only to the agent over the
   authenticated WebSocket. `command_result` never echoes the token or the
   publish URL.
@@ -279,7 +315,10 @@ front that supplies the client identity.
   `mosquitto_pub -r -n -t 'homeassistant/binary_sensor/screen_spy_<agent_id>_online/config'`
   and the other retained discovery, state, and availability topics.
 - Snapshot JPEGs contain whatever is on screen and are published unencrypted
-  by the bridge. Treat broker access as equivalent to screen visibility.
-- TLS covers the control plane and HLS, not MQTT or RTSP. `client_auth =
-  "required"` is incompatible with HA's Generic Camera/HLS player, which cannot
-  send a client certificate; use `none`/`optional` or terminate TLS elsewhere.
+  unless MQTT TLS is enabled. Treat broker access as equivalent to screen
+  visibility.
+- `[tls]` covers the control plane and HLS, not MQTT or RTSP; MQTT TLS is a
+  separate `[mqtt].tls` switch (see [mqtt-tls.md](mqtt-tls.md)). Control-plane
+  `client_auth = "required"` is incompatible with HA's Generic Camera/HLS
+  player, which cannot send a client certificate; use `none`/`optional` or
+  terminate TLS elsewhere.
