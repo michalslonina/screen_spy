@@ -428,9 +428,11 @@ scripts/install.sh
 systemctl --user enable --now screen-spy-agent
 ```
 
-`packaging/screen-spy-server.service` is a hardened system unit for a dedicated
-host: create a `screen-spy` user, install the binary to `/usr/local/bin`, and
-put the config at `/etc/screen-spy/server.toml` owned by that user.
+`packaging/system/screen-spy-server.service` is a hardened system unit for a
+dedicated host; the `screen-spy-server` package installs it as a system unit
+with the binary at `/usr/bin`, the config at `/etc/screen-spy/server.toml` and
+state under `/var/lib/screen-spy`. Release packaging is described in
+`packaging/README.md`.
 
 ## Tests
 

@@ -1,12 +1,12 @@
 [Unit]
 Description=screen-spy capture agent
-Documentation=https://github.com/example/screen-spy
+Documentation=https://github.com/michalslonina/screen_spy
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/screen-spy-agent --config %h/.config/screen-spy/agent.toml
+ExecStart=/usr/bin/screen-spy-agent --config %h/.config/screen-spy/agent.toml
 Restart=on-failure
 RestartSec=5
 Environment=RUST_LOG=info

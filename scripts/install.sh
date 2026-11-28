@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the workspace binaries and install the agent as a systemd user service.
-# The server and CLI are installed the same way; the system unit in packaging/
-# is for a dedicated host (create a screen-spy user, /etc/screen-spy/server.toml).
+# The server and CLI are installed the same way; the system unit in
+# packaging/system/ is for a dedicated host (the .deb/.rpm installs it).
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -13,8 +13,13 @@ cargo build --release --manifest-path "$root/Cargo.toml"
 install -Dm755 "$root/target/release/screen-spy-agent" "$prefix/bin/screen-spy-agent"
 install -Dm755 "$root/target/release/screen-spy-server" "$prefix/bin/screen-spy-server"
 install -Dm755 "$root/target/release/screen-spy" "$prefix/bin/screen-spy"
-install -Dm644 "$root/packaging/screen-spy-agent.service" \
-  "$config_dir/systemd/user/screen-spy-agent.service"
+# One source for the unit: the package installs it as /usr/bin, this per-user
+# install rewrites ExecStart to the $prefix binary.
+unit_dir="$config_dir/systemd/user"
+install -d "$unit_dir"
+sed "s|^ExecStart=/usr/bin/screen-spy-agent|ExecStart=$prefix/bin/screen-spy-agent|" \
+  "$root/packaging/system/screen-spy-agent.service" >"$unit_dir/screen-spy-agent.service"
+chmod 644 "$unit_dir/screen-spy-agent.service"
 
 if systemctl --user daemon-reload 2>/dev/null; then
   echo "agent unit installed; enable it with:"

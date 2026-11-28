@@ -1,0 +1,273 @@
+name: package
+
+# One build, every format.
+#
+# `build` compiles the three binaries once (`--profile dist`) inside the Ubuntu
+# 24.04 image that sets the compatibility floor, and stages three trees
+# (server/cli/agent) under packaging/stage/. Each format job below downloads the
+# tree for its package and repackages it; none runs cargo, so the executable
+# inside a .deb, .rpm and tarball is the same bytes.
+#
+# Triggered by a version tag or by hand. A tag names the version; an untagged
+# run is `0.1.0~git<sha>`, which sorts below the release. Tag pushes attach the
+# artifacts to a GitHub Release; workflow_dispatch runs leave them as workflow
+# artifacts.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (Ubuntu 24.04 baseline)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        run: |
+          if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
+            value=${GITHUB_REF#refs/tags/v}
+          else
+            base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+            value="$base~git$(git rev-parse --short HEAD)"
+          fi
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+          echo "packaging $value"
+
+      # The script builds the image, re-enters it, compiles, and stages the
+      # trees — the same path as a local `scripts/package-build.sh`. A fresh
+      # target keeps the build out of the workspace (local runs default to
+      # the repo's own target/ for cache reuse).
+      - name: Build and stage
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        run: scripts/package-build.sh "${{ steps.version.outputs.value }}"
+
+      # upload-artifact does not preserve permission bits, so each tree is
+      # tarballed (the 0640/0750/0755 modes are part of the trees the format
+      # scripts depend on).
+      - name: Tar the three staged trees
+        run: |
+          for tree in server cli agent; do
+            tar -C packaging/stage -czf "$tree.tar.gz" "$tree"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-spy-server-tree
+          path: server.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-spy-cli-tree
+          path: cli.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-spy-agent-tree
+          path: agent.tar.gz
+
+  deb:
+    name: deb (${{ matrix.package }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [server, cli, agent]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: screen-spy-${{ matrix.package }}-tree
+          path: trees
+
+      - name: Extract the staged tree
+        run: |
+          mkdir -p packaging/stage
+          tar -xzf trees/*.tar.gz -C packaging/stage
+
+      # packaging/deb/build-deb.sh is written by a later agent; the call below
+      # is the contract it implements.
+      - name: Build the .deb
+        run: |
+          packaging/deb/build-deb.sh \
+            --package "${{ matrix.package }}" \
+            --version "${{ needs.build.outputs.version }}" \
+            --stage "packaging/stage/${{ matrix.package }}" \
+            --out dist-deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-spy-deb-${{ matrix.package }}
+          path: dist-deb/*
+          if-no-files-found: error
+
+  rpm:
+    name: rpm (${{ matrix.package }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [server, cli, agent]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: screen-spy-${{ matrix.package }}-tree
+          path: trees
+
+      - name: Extract the staged tree
+        run: |
+          mkdir -p packaging/stage
+          tar -xzf trees/*.tar.gz -C packaging/stage
+
+      - name: Build the .rpm
+        run: |
+          packaging/rpm/build-rpm.sh \
+            --package "${{ matrix.package }}" \
+            --version "${{ needs.build.outputs.version }}" \
+            --stage "packaging/stage/${{ matrix.package }}" \
+            --out dist-rpm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-spy-rpm-${{ matrix.package }}
+          path: dist-rpm/*
+          if-no-files-found: error
+
+  portable:
+    name: portable (${{ matrix.package }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [server, cli, agent]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: screen-spy-${{ matrix.package }}-tree
+          path: trees
+
+      - name: Extract the staged tree
+        run: |
+          mkdir -p packaging/stage
+          tar -xzf trees/*.tar.gz -C packaging/stage
+
+      - name: Build the tarball
+        run: |
+          packaging/portable/build-portable.sh \
+            --package "${{ matrix.package }}" \
+            --version "${{ needs.build.outputs.version }}" \
+            --stage "packaging/stage/${{ matrix.package }}" \
+            --out dist-portable
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-spy-portable-${{ matrix.package }}
+          path: dist-portable/*
+          if-no-files-found: error
+
+  verify:
+    name: verify (${{ matrix.format }} on ${{ matrix.image }})
+    needs: [deb, rpm, portable]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: deb
+            image: ubuntu:24.04
+          - format: deb
+            image: debian:13
+          - format: rpm
+            image: fedora:41
+          - format: portable
+            image: ubuntu:24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: screen-spy-${{ matrix.format }}-*
+          merge-multiple: true
+          path: dist
+
+      # Install the format's three packages into a clean container and run each
+      # binary's --version: proves the dependency set resolves and the binaries
+      # start on that distro. The portable leg is completed by the portable
+      # agent once its layout is fixed.
+      - name: Install and smoke
+        run: |
+          case "${{ matrix.format }}" in
+            deb)
+              docker run --rm -v "$PWD/dist:/pkg:ro" "${{ matrix.image }}" sh -c '
+                set -eu
+                apt-get update -qq
+                apt-get install -y -qq /pkg/*.deb >/dev/null
+                screen-spy-server --version
+                screen-spy --version
+                screen-spy-agent --version
+              '
+              ;;
+            rpm)
+              docker run --rm -v "$PWD/dist:/pkg:ro" "${{ matrix.image }}" sh -c '
+                set -eu
+                dnf install -y -q /pkg/*.rpm >/dev/null
+                screen-spy-server --version
+                screen-spy --version
+                screen-spy-agent --version
+              '
+              ;;
+            portable)
+              docker run --rm -v "$PWD/dist:/pkg:ro" "${{ matrix.image }}" sh -c '
+                set -eu
+                mkdir -p /tmp/portable
+                tar -xzf /pkg/*.tar.gz -C /tmp/portable
+                find /tmp/portable -type f -name "screen-spy*" -executable \
+                  -exec {} --version \;
+              '
+              ;;
+          esac
+
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [deb, rpm, portable, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: screen-spy-deb-*
+          merge-multiple: true
+          path: artifacts/deb
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: screen-spy-rpm-*
+          merge-multiple: true
+          path: artifacts/rpm
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: screen-spy-portable-*
+          merge-multiple: true
+          path: artifacts/portable
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**
+          generate_release_notes: true

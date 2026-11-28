@@ -1,6 +1,6 @@
 [Unit]
 Description=screen-spy control server
-Documentation=https://github.com/example/screen-spy
+Documentation=https://github.com/michalslonina/screen_spy
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Wants=network-online.target
 Type=simple
 User=screen-spy
 Group=screen-spy
-ExecStart=/usr/local/bin/screen-spy-server --config /etc/screen-spy/server.toml
+ExecStart=/usr/bin/screen-spy-server --config /etc/screen-spy/server.toml
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
@@ -20,6 +20,9 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=true
 MemoryDenyWriteExecute=true
+# The live media plane writes HLS under /var/lib/screen-spy; ProtectSystem=strict
+# makes everything else read-only.
+ReadWritePaths=/var/lib/screen-spy
 
 [Install]
 WantedBy=multi-user.target

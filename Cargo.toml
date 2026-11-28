@@ -55,5 +55,15 @@ lto = "thin"
 strip = true
 codegen-units = 1
 
+# Shipping profile (`cargo build --profile dist`): release, minus unwind.
+# `panic = "abort"` is safe for all three binaries: none calls `catch_unwind`,
+# and the two daemons are systemd-managed with Restart=on-failure, so an
+# aborting panic restarts cleanly instead of unwinding into a half-dead process.
+[profile.dist]
+inherits = "release"
+panic = "abort"
+debug = 0
+strip = "symbols"
+
 [patch.crates-io]
 arcly-stream = { path = "vendor/arcly-stream" }

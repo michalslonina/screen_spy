@@ -1,0 +1,50 @@
+# screen-spy control server
+bind = "0.0.0.0:8787"
+token = "REPLACE-WITH-THE-SHARED-TOKEN"
+
+[mqtt]
+enabled = false
+host = "127.0.0.1"
+port = 1883
+username = ""
+password = ""
+client_id = "screen-spy-server"
+discovery_prefix = "homeassistant"
+base_topic = "screen-spy"
+snapshot_interval_secs = 0
+tls = false
+# ca_file = "/etc/screen-spy/mqtt-ca.crt"          # verify the broker; replaces system roots
+# client_cert = "/etc/screen-spy/mqtt-client.crt"  # optional mTLS
+# client_key = "/etc/screen-spy/mqtt-client.key"
+
+# [media]                    # live H.264/AAC plane; off by default
+# enabled = false
+# rtmp_bind = "0.0.0.0:1935"     # plaintext RTMP ingest (rtmp://)
+# rtsp_bind = "0.0.0.0:8554"     # plaintext RTSP egress (rtsp://)
+# rtmps_bind = "0.0.0.0:1936"  # optional TLS RTMP ingest (rtmps://); no plaintext here
+# rtsps_bind = "0.0.0.0:8322"  # optional TLS RTSP egress (rtsps://); no plaintext here
+# hls_dir = "/var/lib/screen-spy/hls"
+# public_base_url = "https://screen-spy.example.lan"
+# public_rtsp_url = "rtsp://screen-spy.example.lan:8554"
+# public_rtmp_url = "rtmp://screen-spy.example.lan:1935"
+# public_rtmps_url = "rtmps://screen-spy.example.lan:1936"
+# playback_token_ttl_secs = 0  # RTSP playback token lifetime (0 = never expires)
+
+[tls]
+enabled = false
+# cert = "/etc/screen-spy/server.crt"
+# key = "/etc/screen-spy/server.key"
+# client_ca = "/etc/screen-spy/ca.crt"
+# client_auth = "required"   # none | optional | required
+# min_version = "1.2"        # 1.2 | 1.3
+
+# [onvif]                   # discoverable ONVIF Profile S device; off by default
+# enabled = false
+# bind = "0.0.0.0:8080"
+# public_base_url = "http://screen-spy.example.lan:8080"
+#
+# HTTPS/mTLS is opt-in. Generate a private CA and certificates:
+#   screen-spy pki init-ca --name ca
+#   screen-spy pki issue --name server --ca ca --server
+#   screen-spy pki issue --name agent --ca ca --client
+# then set [tls] enabled, cert, key, and (for mTLS) client_ca.
