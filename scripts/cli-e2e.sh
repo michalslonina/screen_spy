@@ -442,9 +442,9 @@ if capture "cli media info" "$CLI_BIN" --config "$CLI_CFG" media info "$AGENT"; 
   INFO_ACTIVE=$(json_field "$INFO" media_status.active)
   if printf '%s' "$HLS_URL" | grep -q '/media/hls/' \
      && printf '%s' "$RTSP_URL" | grep -q '^rtsp://' \
-     && [ "$HLS_AUDIO" = true ] && [ "$RTSP_AUDIO" = false ] \
+     && [ "$HLS_AUDIO" = true ] && [ "$RTSP_AUDIO" = true ] \
      && [ "$INFO_ACTIVE" = true ]; then
-    record media-info PASS "HLS+RTSP, audio hls=true rtsp=false, active"
+    record media-info PASS "HLS+RTSP, audio hls=true rtsp=true, active"
   else
     record media-info FAIL "hls=[$HLS_URL] rtsp=[$RTSP_URL] audio=[$HLS_AUDIO/$RTSP_AUDIO] active=[$INFO_ACTIVE]"
   fi

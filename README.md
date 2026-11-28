@@ -307,10 +307,12 @@ Playback:
 - HLS: `https://SERVER:8787/media/hls/AGENT_ID/PUBLISH_TOKEN/index.m3u8`
   (H.264 + AAC). The token is in the path because media players cannot send an
   `Authorization` header; treat the URL as a secret.
-- RTSP: `rtsp://SERVER:8554/live/AGENT_ID` — video only. arcly-stream 0.8.3
-  RTSP egress carries no audio, and RTSP ingest drops AAC.
+- RTSP: `rtsp://SERVER:8554/live/AGENT_ID` (H.264 + AAC when the publisher
+  sends audio). The vendored arcly-stream fork carries the AAC track as
+  RFC 3640 AAC-hbr over TCP-interleaved or UDP transport; RTSP *ingest* still
+  drops AAC.
 - `GET /api/agents/{id}/media` (auth) returns `hls_url`, `rtsp_url`,
-  `snapshot_url`, explicit `audio: {hls: true, rtsp: false}` flags, and the
+  `snapshot_url`, explicit `audio: {hls: true, rtsp: true}` flags, and the
   agent's current `media_status` (active, fps, frames_sent, last_error; never a
   URL).
 
@@ -385,7 +387,7 @@ and RTSP, and asserts a clean SIGTERM with no orphan ffmpeg.
 `scripts/agent-media-e2e.sh` is the phase-9b agent gate: a synthetic agent with
 a synthetic audio command is started against a real server, `POST /media/start`
 drives the agent's own ffmpeg, and the gate proves one H.264 + one AAC over the
-authenticated HLS route, H.264-only RTSP, a clean `POST /media/stop` with no
+authenticated HLS route, H.264 + AAC RTSP, a clean `POST /media/stop` with no
 orphan publisher, an `audio=false` round trip, and exit 0 on SIGTERM for both
 processes. `scripts/cli-e2e.sh` is the phase-11a CLI gate: it drives the release
 `screen-spy` binary through health, wrong-token 401, `init`, `keygen`, a
@@ -394,7 +396,7 @@ shutdown with no orphan publisher. `scripts/tls-e2e.sh` is the phase-11b gate:
 it generates a CA/server/client PKI, proves CA-signed verification and foreign
 CA rejection, runs the server with `client_auth = "required"`, exercises CLI
 HTTPS health/agents/snapshot/media, a wss agent, HLS over HTTPS with mTLS, and
-plaintext video-only RTSP, then repeats HLS with `client_auth = "none"` and a
+plaintext H.264 + AAC RTSP, then repeats HLS with `client_auth = "none"` and a
 CA-only client, checking SIGTERM and orphan cleanup throughout.
 
 ## Verification
@@ -424,8 +426,8 @@ CA-only client, checking SIGTERM and orphan cleanup throughout.
 - VP9 trades some compression efficiency versus AV1 for WebM-native playback
   and an all-royalty-free stack.
 - Live view is JPEG/PCM; only the archive uses VP9/Opus.
-- RTSP live egress is video-only, and RTSP ingest drops AAC. HLS carries AAC
-  when the publisher sends it.
+- RTSP live egress carries H.264 + AAC when the publisher sends audio; RTSP
+  *ingest* still drops AAC. HLS carries AAC when the publisher sends it.
 - HLS segment numbering restarts at `seg0.ts` after a publisher reconnect;
   players should reload the playlist rather than assume a monotonic sequence.
 - The Home Assistant MQTT camera is still-image only; HLS/RTSP live cameras are

@@ -8,6 +8,10 @@ members = [
     "crates/server",
     "crates/cli",
     "crates/tests",
+    # The vendored arcly-stream fork is a workspace member so its unit tests can
+    # be run directly (`cargo test -p arcly-stream --all-features`). It is not a
+    # default member, so `cargo build` still builds only the binaries.
+    "vendor/arcly-stream",
 ]
 # Plain `cargo build` builds the shipped binaries and their shared libraries;
 # the test runner is opt-in.
@@ -49,3 +53,6 @@ base64 = "0.22"
 lto = "thin"
 strip = true
 codegen-units = 1
+
+[patch.crates-io]
+arcly-stream = { path = "vendor/arcly-stream" }

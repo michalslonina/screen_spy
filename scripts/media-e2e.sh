@@ -300,7 +300,10 @@ if ! wait_hls "$HLS_DIR/live/$AGENT" 2 100; then
   record hls-route FAIL "no HLS output"
   record hls-video FAIL "no HLS output"
   record hls-audio FAIL "no HLS output"
-  record rtsp-video FAIL "no HLS output"
+  record rtsp-tcp-video FAIL "no HLS output"
+  record rtsp-tcp-audio FAIL "no HLS output"
+  record rtsp-udp-video FAIL "no HLS output"
+  record rtsp-udp-audio FAIL "no HLS output"
   finish
 fi
 SEGS=$(find "$HLS_DIR/live/$AGENT" -maxdepth 1 -type f -name 'seg*.ts' | wc -l)
@@ -347,41 +350,52 @@ fi
 
 # ─────────────────────────────── RTSP egress ────────────────────────────────
 
-if ! kill -0 "$PUB_PID" 2>/dev/null; then
-  # The probes overran the publisher; restart a short one for RTSP.
-  ffmpeg -hide_banner -loglevel warning -re \
-    -f lavfi -i "testsrc2=size=640x360:rate=30" \
-    -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
-    -t 10 \
-    -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -pix_fmt yuv420p \
-    -c:a aac -b:a 128k -ar 48000 -ac 2 \
-    -f flv "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT?token=$TOKEN" \
-    >>"$PUB_LOG" 2>&1 &
-  PUB_PID=$!
-  sleep 1
-fi
+# Restart the publisher so both RTSP probes (TCP then UDP) are served by one
+# live stream; the first publisher was sized for the HLS probes.
+kill "$PUB_PID" 2>/dev/null
+wait "$PUB_PID" 2>/dev/null
+ffmpeg -hide_banner -loglevel warning -re \
+  -f lavfi -i "testsrc2=size=640x360:rate=30" \
+  -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
+  -t 40 \
+  -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -pix_fmt yuv420p \
+  -c:a aac -b:a 128k -ar 48000 -ac 2 \
+  -f flv "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT?token=$TOKEN" \
+  >>"$PUB_LOG" 2>&1 &
+PUB_PID=$!
+sleep 2
 
-capture "rtsp egress probe" timeout 10 \
-  ffprobe -v error -rtsp_transport tcp \
-  -i "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT" \
-  -show_entries stream=codec_type,codec_name -of json
-if [ $? -ne 0 ]; then
-  record rtsp-video FAIL "ffprobe could not read the RTSP stream"
-  record_info rtsp-audio ABSENT "no media served"
-else
-  RTSP_CODECS=$(codecs_of_json "$CAPTURE_OUT")
-  printf 'rtsp codecs: %s\n' "$RTSP_CODECS" >>"$LOG"
-  printf '%s\n' "$RTSP_CODECS" | grep -q 'video:h264' \
-    && record rtsp-video PASS "video:h264" \
-    || record rtsp-video FAIL "no video:h264: [$RTSP_CODECS]"
-  if printf '%s\n' "$RTSP_CODECS" | grep -q 'audio:'; then
-    record_info rtsp-audio PRESENT "$RTSP_CODECS"
-  else
-    record_info rtsp-audio ABSENT "video-only (arcly 0.8.3 RTSP egress)"
+# ffprobe the RTSP egress over one transport and require exactly one H.264 and
+# exactly one AAC stream (no weaker "at least one" check).
+check_rtsp() {
+  local label=$1
+  local transport=${2:-}
+  local args=()
+  [ -n "$transport" ] && args=(-rtsp_transport "$transport")
+  capture "rtsp egress probe ($label)" timeout 12 \
+    ffprobe -v error "${args[@]}" \
+    -i "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT" \
+    -show_entries stream=codec_type,codec_name -of json
+  if [ $? -ne 0 ]; then
+    record "rtsp-$label-video" FAIL "ffprobe could not read the RTSP stream"
+    record "rtsp-$label-audio" FAIL "ffprobe could not read the RTSP stream"
+    return
   fi
-fi
+  local codecs
+  codecs=$(codecs_of_json "$CAPTURE_OUT")
+  printf 'rtsp %s codecs: %s\n' "$label" "$codecs" >>"$LOG"
+  [ "$(printf '%s\n' "$codecs" | grep -o 'video:h264' | wc -l)" -eq 1 ] \
+    && record "rtsp-$label-video" PASS "exactly one video:h264" \
+    || record "rtsp-$label-video" FAIL "want one video:h264, saw [$codecs]"
+  [ "$(printf '%s\n' "$codecs" | grep -o 'audio:aac' | wc -l)" -eq 1 ] \
+    && record "rtsp-$label-audio" PASS "exactly one audio:aac" \
+    || record "rtsp-$label-audio" FAIL "want one audio:aac, saw [$codecs]"
+}
 
-# Media info endpoint advertises the HLS audio capability but not RTSP audio.
+check_rtsp tcp tcp       # TCP-interleaved (-rtsp_transport tcp)
+check_rtsp udp ""        # UDP, ffprobe's default transport
+
+# Media info endpoint advertises both HLS and RTSP audio capability.
 capture "media info" curl -fsS \
   "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/media?token=$SECRET"
 if [ $? -eq 0 ]; then
@@ -392,13 +406,13 @@ try:
 except Exception:
     print("parse-error"); sys.exit(0)
 ok = (d.get("audio", {}).get("hls") is True
-      and d.get("audio", {}).get("rtsp") is False
+      and d.get("audio", {}).get("rtsp") is True
       and "index.m3u8" in d.get("hls_url", "")
       and "/live/" in d.get("rtsp_url", ""))
 print("ok" if ok else "bad")
 ')
   [ "$INFO_OK" = ok ] \
-    && record media-info PASS "hls_audio=true rtsp_audio=false" \
+    && record media-info PASS "hls_audio=true rtsp_audio=true" \
     || record media-info FAIL "unexpected JSON: $CAPTURE_OUT"
 else
   record media-info FAIL "GET /api/agents/$AGENT/media failed"

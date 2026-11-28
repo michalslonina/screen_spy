@@ -7,7 +7,7 @@ when the broker is down.
 
 MQTT gives Home Assistant the control plane (availability, capture settings,
 snapshot, media start/stop) and a still-image camera. Live H.264/AAC is served
-by the media plane over HLS and video-only RTSP; see [Cameras](#cameras).
+by the media plane over HLS and RTSP; see [Cameras](#cameras).
 
 ## Mosquitto
 
@@ -204,7 +204,7 @@ fed by the media plane.
 Live output is idle until Start Media is pressed; the camera errors until then.
 The stream key is `live/<agent_id>`.
 
-RTSP (video only — arcly 0.8.3 RTSP egress carries no audio):
+RTSP (H.264 + AAC when the agent's publisher sends audio):
 
 | Field | Value |
 |---|---|
@@ -217,7 +217,7 @@ HLS (H.264 + AAC), with the server token in the path:
 
 The HLS URL is authenticated: anyone holding it can read the stream until the
 token is rotated. Prefer RTSP on the trusted LAN. Audio is available over HLS
-(AAC) and in the screen-spy web UI, never over RTSP.
+and RTSP (AAC), and in the screen-spy web UI.
 
 ### TLS
 

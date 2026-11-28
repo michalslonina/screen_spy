@@ -1,0 +1,56 @@
+# Vendored arcly-stream fork
+
+- Base: `arcly-stream` 0.8.3 from crates.io (MIT).
+- Why vendored: upstream is GitLab-hosted and not publicly reachable; 0.8.3 is
+  the last release and has no RTSP audio egress.
+- The crate version stays `0.8.3` so the workspace `=0.8.3` requirement resolves
+  through `[patch.crates-io]`.
+
+## Local changes
+
+All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`, and
+`src/codec/av1.rs`.
+
+1. `src/protocol/rtp.rs`: new `AacPacketizer` (RFC 3640 AAC-hbr egress) plus a
+   `MAX_AAC_AU_SIZE` constant. It carries one raw AAC access unit per RTP
+   packet: a 16-bit `AU-headers-length` of 16, one 16-bit AU-header
+   (`sizelength=13` size, `indexlength=3` index 0), then the raw AU. The marker
+   bit is set, the sequence number advances per packet, packet buffers are
+   recycled like `RtpPacketizer::packetize_into`, and AUs larger than 8191 bytes
+   are skipped (the 13-bit size field cannot represent them). Includes unit
+   tests for header bytes, sequence, marker, timestamp, round-trip through
+   `AacDepacketizer`, and oversized-AU handling.
+
+2. `src/protocol/rtsp/egress.rs`: RTSP **audio egress** (H.264/H.265 + AAC).
+
+   - `build_sdp(codec, audio)` adds an optional AAC track when the stream has a
+     cached `CodecId::AAC` config:
+     `m=audio 0 RTP/AVP 97`, `a=rtpmap:97 MPEG4-GENERIC/<rate>/<channels>`,
+     `a=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=<hex ASC>`,
+     `a=control:streamid=1`. Video stays `streamid=0`. Sample rate and channel
+     count are decoded from the AudioSpecificConfig (4-bit frequency index and
+     channel config; defaults 48000/2).
+   - DESCRIBE passes `handle.cached_configs().1` into `build_sdp`.
+   - SETUP distinguishes tracks from the URI's `streamid=` / `trackID=` (0 or
+     absent = video, 1 = audio), and returns 404 for an audio SETUP when no AAC
+     config was advertised. It stores per-track transport state: TCP
+     interleaved channels (video default 0, audio default 2, echoing the
+     client's `interleaved=a-b` pair) or separate UDP `UdpMedia` sockets per
+     track. A session may not mix transports; a mixed SETUP returns 461 rather
+     than silently sending a track nowhere.
+   - PLAY over TCP-interleaved sends video on the video channel and AAC on the
+     audio channel: ADTS headers are stripped (7 bytes, or 9 with CRC, detected
+     via the `0xFFF` syncword; already-raw frames pass through), CONFIG frames
+     are skipped, PT is 97, the audio SSRC is distinct, and the RTP timestamp is
+     `pts_ms * sample_rate / 1000`.
+   - PLAY over UDP sends both tracks to their per-track client RTP ports.
+     H.264/H.265 behavior is unchanged.
+   - Unit tests cover SDP audio advertisement, track-id parsing, ADTS stripping,
+     and deriving the AAC track from a cached config.
+
+3. `src/codec/av1.rs`: behavior-neutral refactor of `parse_sequence_header`'s
+   `level` binding to a single `let level = if ... { ... } else { ... }`
+   expression. The vendored crate is a workspace member (so
+   `cargo test -p arcly-stream` works), which puts it under the workspace's
+   `clippy -D warnings`; upstream's late initialization tripped
+   `clippy::needless_late_init`. No parsing behavior changes.

@@ -10,7 +10,7 @@
 #   * plain HTTP to the TLS port does not serve the API
 #   * a synthetic agent connects over wss:// and publishes H.264/AAC
 #   * HLS fetched over HTTPS (curl --cacert --cert --key) is h264+aac
-#   * RTSP remains plaintext and video-only
+#   * RTSP remains plaintext and carries H.264 + AAC
 #   * a second server with client_auth = none accepts a CA-only HLS fetch
 #   * both processes exit 0 on SIGTERM and leave no publisher behind
 #
@@ -526,6 +526,7 @@ else
   record hls-video FAIL "no start"
   record hls-audio FAIL "no start"
   record rtsp-video FAIL "no start"
+  record rtsp-audio FAIL "no start"
   finish
 fi
 
@@ -534,6 +535,7 @@ if ! wait_hls "$HLS_DIR/live/$AGENT" 2 240; then
   record hls-video FAIL "no HLS output"
   record hls-audio FAIL "no HLS output"
   record rtsp-video FAIL "no HLS output"
+  record rtsp-audio FAIL "no HLS output"
   finish
 fi
 
@@ -567,15 +569,16 @@ capture "rtsp egress probe" timeout 15 \
   -show_entries stream=codec_type,codec_name -of json
 if [ $? -ne 0 ]; then
   record rtsp-video FAIL "ffprobe could not read the plaintext RTSP stream"
+  record rtsp-audio FAIL "ffprobe could not read the plaintext RTSP stream"
 else
   RTSP_CODECS=$(codecs_of_json "$CAPTURE_OUT")
   printf 'rtsp codecs: %s\n' "$RTSP_CODECS" >>"$LOG"
-  if printf '%s\n' "$RTSP_CODECS" | grep -q 'video:h264' \
-     && ! printf '%s\n' "$RTSP_CODECS" | grep -q 'audio:'; then
-    record rtsp-video PASS "plaintext RTSP, video:h264 only"
-  else
-    record rtsp-video FAIL "unexpected RTSP codecs: [$RTSP_CODECS]"
-  fi
+  [ "$(printf '%s\n' "$RTSP_CODECS" | grep -o 'video:h264' | wc -l)" -eq 1 ] \
+    && record rtsp-video PASS "plaintext RTSP, exactly one video:h264" \
+    || record rtsp-video FAIL "want one video:h264, saw [$RTSP_CODECS]"
+  [ "$(printf '%s\n' "$RTSP_CODECS" | grep -o 'audio:aac' | wc -l)" -eq 1 ] \
+    && record rtsp-audio PASS "plaintext RTSP, exactly one audio:aac" \
+    || record rtsp-audio FAIL "want one audio:aac, saw [$RTSP_CODECS]"
 fi
 
 capture "cli media stop (mTLS)" "$CLI_BIN" --server "https://127.0.0.1:$HTTP_PORT" \

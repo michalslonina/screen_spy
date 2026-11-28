@@ -1,0 +1,194 @@
+[package]
+name        = "arcly-stream"
+version     = "0.8.3"
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+readme        = "../README.md"
+documentation = "https://docs.rs/arcly-stream"
+homepage      = "https://gitlab.com/arcly/arcly-stream"
+description = "An open-extensible live-media streaming kernel: lock-free zero-copy frame fan-out, instant-start GOP cache, a pluggable multi-protocol ingestion layer (RTMP, RTSP, SRT, WHIP/WHEP shipped), and a feature-gated pure-Rust media plane (MPEG-TS/HLS/fMP4) — runtime, config, and metrics free."
+keywords    = ["streaming", "rtmp", "media", "hls", "video"]
+categories  = ["multimedia::video", "multimedia", "network-programming", "asynchronous"]
+
+[package.metadata.docs.rs]
+# Build with every adapter visible; annotate feature-gated items.
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+arcly-stream-macros = { path = "../arcly-stream-macros", version = "0.8.3", optional = true }
+
+# Core (always on) — the pure engine has a tiny dependency surface.
+bytes        = { workspace = true }
+thiserror    = { workspace = true }
+serde        = { workspace = true }
+async-trait  = { workspace = true }
+tokio        = { workspace = true }
+tokio-util   = { workspace = true }
+dashmap      = { workspace = true }
+arc-swap     = { workspace = true }
+tracing      = { workspace = true }
+bitflags     = { workspace = true }
+
+# ── Adapter dependencies (all optional, gated below) ────────────────────────
+prometheus   = { version = "0.13", optional = true, default-features = false, features = ["process"] }
+memchr       = { version = "2",    optional = true }
+
+[features]
+default = []
+
+# In-process reference ClusterRelay: an origin/edge federation that mirrors a
+# stream from a peer node's PlaybackRegistry into the local PublishRegistry, with
+# an in-memory directory (control plane). The contracts always compile; this adds
+# a working, testable implementation.
+cluster = []
+
+# Ergonomic derive macros (#[derive(MediaSink)], #[protocol]).
+macros = ["dep:arcly-stream-macros"]
+
+# Production signed-token StreamAuthenticator (HMAC-SHA-256). Dependency-free:
+# the HMAC is a small, test-vector-checked in-crate implementation.
+auth-token = []
+
+# Reference storage adapters — the StorageBackend trait always compiles.
+storage-fs = []
+
+# Reusable ingest scaffolding (accept loop, keyframe gate, rate limit).
+ingest = ["dep:memchr"]
+
+# Codec bitstream parsers — pure Rust, no native deps. Opt in per codec; the
+# `codec` umbrella keeps its original meaning (baseline H.264 + AAC).
+codec      = ["codec-h264", "codec-aac"]
+codec-h264 = ["_codec", "_nal"]
+codec-aac  = ["_codec"]
+codec-h265 = ["_codec", "_nal"]
+codec-vvc  = ["_codec", "_nal"]
+codec-av1  = ["_codec"]
+codec-vp9  = ["_codec"]
+# Every codec parser at once.
+codecs-all = ["codec", "codec-h265", "codec-av1", "codec-vp9", "codec-vvc"]
+
+# Internal markers (not part of the public feature contract):
+#   _codec — at least one codec module is compiled
+#   _nal   — the shared Annex-B NAL scanner (H.264 / H.265 / VVC)
+_codec = []
+# The shared Annex-B scanner is `memchr`-accelerated, so any NAL codec pulls it
+# in (a tiny, ubiquitous crate). `ingest` enables `memchr` independently, so the
+# scanner module compiles under either feature without coupling the two.
+_nal   = ["dep:memchr"]
+
+# HLS / LL-HLS packager: Muxer/Packager traits, segmenter, M3U8 playlists.
+hls = []
+
+# DASH / LL-DASH manifest + packager (CMAF, SegmentTimeline MPD). Reuses the
+# `hls` Muxer/Packager traits; pair with the `fmp4` muxer for real CMAF output.
+dash = ["hls"]
+
+# Native MPEG-TS muxer (MpegTsMuxer) — real PAT/PMT/PES/PCR container output.
+mpegts = ["hls", "codec-h264"]
+
+# Native fragmented-MP4 / CMAF muxer (Fmp4Muxer) — ftyp+moov init segments and
+# moof+mdat media fragments for LL-HLS egress (H.264 today; codec-generic
+# fragment path for next-gen codecs).
+fmp4 = ["hls", "codec-h264"]
+
+# Working RTMP ingest/egress ProtocolHandler (handshake, chunking, AMF0, FLV).
+rtmp = ["ingest", "codec-h264", "codec-aac", "tokio/io-util"]
+
+# Shared RTP/RTCP depacketizer (RFC 3550 + H.264 RFC 6184: single-NAL, STAP-A,
+# FU-A → Annex-B reassembly). Internal marker pulled in by `rtsp` and `webrtc`.
+_rtp = ["_nal", "codec-h264"]
+
+# Native RTSP ingest handler — OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN state
+# machine, SDP parsing, and TCP-interleaved (RTP-over-RTSP) transport for IP
+# cameras and hardware encoders. UDP transport shares the same depacketizer.
+rtsp = ["ingest", "_rtp", "tokio/io-util"]
+
+# Shared MPEG-TS demuxer (PAT/PMT/PES → elementary access units). Internal
+# marker pulled in by the TS-over-UDP transports (`srt`, `udp`).
+_mpegts = ["codec-h264", "codec-aac"]
+
+# Native SRT ingest handler — caller/listener handshake, control/data packet
+# parsing, and MPEG-TS payload extraction → elementary streams, with a full ARQ
+# loss-recovery window (NAK/ACK retransmission).
+srt = ["ingest", "_mpegts"]
+
+# SRT AES-CTR encryption with the KMREQ/KMRSP key-material exchange
+# (draft-sharabayko-srt §6). Pure-Rust AES/SHA-1/PBKDF2 — no crypto dependency,
+# still `#![forbid(unsafe_code)]`. Off by default.
+srt-encrypt = ["srt"]
+
+# ONVIF device discovery via WS-Discovery (SOAP-over-UDP multicast). Probes for
+# NetworkVideoTransmitter cameras and parses their device-service URLs/scopes.
+# Dependency-free (hand-rolled SOAP/XML), no `unsafe`.
+onvif = ["tokio/net", "tokio/time"]
+
+# Plain MPEG-TS-over-UDP ingest (`UdpTsHandler`) — bind a UDP socket and feed
+# each datagram's TS packets through the shared demuxer onto the bus. No
+# handshake; the classic `udp://` / multicast contribution feed.
+udp = ["ingest", "_mpegts"]
+
+# WebRTC WHIP/WHEP signaling + RTP/RTCP routing. The SDP offer/answer exchange,
+# resource lifecycle, and RTP depacketizer (with PLI/FIR feedback) are native;
+# the DTLS-SRTP transport is injected via the `DtlsSrtpTransport` seam, so the
+# kernel pulls in no crypto and stays `#![forbid(unsafe_code)]`.
+webrtc = ["ingest", "_rtp"]
+
+# Segment/recording sink writing through a StorageBackend.
+record = []
+
+# Prometheus implementation of the Observer trait. OFF by default: the engine
+# never pulls in a metrics registry unless the consumer asks for it.
+metrics = ["dep:prometheus"]
+
+# Convenience bundle.
+full = [
+    "macros",
+    "storage-fs",
+    "ingest",
+    "metrics",
+    "codecs-all",
+    "hls",
+    "dash",
+    "mpegts",
+    "fmp4",
+    "rtmp",
+    "rtsp",
+    "srt",
+    "srt-encrypt",
+    "onvif",
+    "udp",
+    "webrtc",
+    "record",
+    "auth-token",
+]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "io-util"] }
+async-trait = { workspace = true }
+serde_json = "1"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "fanout"
+harness = false
+
+# WHEP egress packetization: measures the fragmentation work that M4's shared
+# packetization (`RtpPacketizer::fragment_into`/`stamp_into`) would hoist out of
+# the per-viewer loop. Run with `cargo bench --bench whep_packetize --features webrtc`.
+[[bench]]
+name = "whep_packetize"
+harness = false
+
+# Runnable origin/edge federation demo — needs the in-process relay impl.
+[[example]]
+name = "cluster_relay"
+required-features = ["cluster"]
+
+# Cross-process/cross-machine federation: a ClusterRelay over real TCP. Implements
+# the trait directly, so it needs no `cluster` feature (that ships the in-process
+# reference). Demonstrates how to scale viewers across nodes.
+[[example]]
+name = "network_relay"

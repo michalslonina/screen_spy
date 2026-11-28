@@ -5,7 +5,8 @@
 # mints an RTMP URL, and POST /media/start makes the agent's own ffmpeg publish
 # H.264/AAC. The gate then proves:
 #   * HLS over the authenticated route has exactly one H.264 and one AAC stream
-#   * RTSP egress is H.264 (arcly 0.8.3 carries no audio there)
+#   * RTSP egress has exactly one H.264 and one AAC stream, over both
+#     TCP-interleaved (-rtsp_transport tcp) and UDP (ffprobe's default)
 #   * StopMedia reports inactive and leaves no publisher ffmpeg behind
 #   * audio=false starts and stops cleanly
 #   * both processes exit 0 on SIGTERM
@@ -384,7 +385,10 @@ else
   record hls-output FAIL "no start"
   record hls-video FAIL "no start"
   record hls-audio FAIL "no start"
-  record rtsp-video FAIL "no start"
+  record rtsp-tcp-video FAIL "no start"
+  record rtsp-tcp-audio FAIL "no start"
+  record rtsp-udp-video FAIL "no start"
+  record rtsp-udp-audio FAIL "no start"
   finish
 fi
 
@@ -392,7 +396,10 @@ if ! wait_hls "$HLS_DIR/live/$AGENT" 2 240; then
   record hls-output FAIL "no playlist/2 segments in 60 s"
   record hls-video FAIL "no HLS output"
   record hls-audio FAIL "no HLS output"
-  record rtsp-video FAIL "no HLS output"
+  record rtsp-tcp-video FAIL "no HLS output"
+  record rtsp-tcp-audio FAIL "no HLS output"
+  record rtsp-udp-video FAIL "no HLS output"
+  record rtsp-udp-audio FAIL "no HLS output"
   finish
 fi
 FIRST_NS=$(date +%s%N)
@@ -430,25 +437,35 @@ fi
 
 # ─────────────────────────────── RTSP egress ────────────────────────────────
 
-capture "rtsp egress probe" timeout 15 \
-  ffprobe -v error -rtsp_transport tcp \
-  -i "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT" \
-  -show_entries stream=codec_type,codec_name -of json
-if [ $? -ne 0 ]; then
-  record rtsp-video FAIL "ffprobe could not read the RTSP stream"
-  record_info rtsp-audio ABSENT "no media served"
-else
-  RTSP_CODECS=$(codecs_of_json "$CAPTURE_OUT")
-  printf 'rtsp codecs: %s\n' "$RTSP_CODECS" >>"$LOG"
-  printf '%s\n' "$RTSP_CODECS" | grep -q 'video:h264' \
-    && record rtsp-video PASS "video:h264" \
-    || record rtsp-video FAIL "no video:h264: [$RTSP_CODECS]"
-  if printf '%s\n' "$RTSP_CODECS" | grep -q 'audio:'; then
-    record_info rtsp-audio PRESENT "$RTSP_CODECS"
-  else
-    record_info rtsp-audio ABSENT "video-only (arcly 0.8.3 RTSP egress)"
+# ffprobe the RTSP egress over one transport and require exactly one H.264 and
+# exactly one AAC stream (no weaker "at least one" check).
+check_rtsp() {
+  local label=$1
+  local transport=${2:-}
+  local args=()
+  [ -n "$transport" ] && args=(-rtsp_transport "$transport")
+  capture "rtsp egress probe ($label)" timeout 15 \
+    ffprobe -v error "${args[@]}" \
+    -i "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT" \
+    -show_entries stream=codec_type,codec_name -of json
+  if [ $? -ne 0 ]; then
+    record "rtsp-$label-video" FAIL "ffprobe could not read the RTSP stream"
+    record "rtsp-$label-audio" FAIL "ffprobe could not read the RTSP stream"
+    return
   fi
-fi
+  local codecs
+  codecs=$(codecs_of_json "$CAPTURE_OUT")
+  printf 'rtsp %s codecs: %s\n' "$label" "$codecs" >>"$LOG"
+  [ "$(printf '%s\n' "$codecs" | grep -o 'video:h264' | wc -l)" -eq 1 ] \
+    && record "rtsp-$label-video" PASS "exactly one video:h264" \
+    || record "rtsp-$label-video" FAIL "want one video:h264, saw [$codecs]"
+  [ "$(printf '%s\n' "$codecs" | grep -o 'audio:aac' | wc -l)" -eq 1 ] \
+    && record "rtsp-$label-audio" PASS "exactly one audio:aac" \
+    || record "rtsp-$label-audio" FAIL "want one audio:aac, saw [$codecs]"
+}
+
+check_rtsp tcp tcp       # TCP-interleaved (-rtsp_transport tcp)
+check_rtsp udp ""        # UDP, ffprobe's default transport
 
 # Media info reports the same active publisher and audio capability flags.
 INFO_BODY=$(curl -s "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/media?token=$SECRET")
@@ -457,8 +474,8 @@ INFO_AUDIO=$(json_field "$INFO_BODY" media_status.audio)
 INFO_HLS_AUDIO=$(json_field "$INFO_BODY" audio.hls)
 INFO_RTSP_AUDIO=$(json_field "$INFO_BODY" audio.rtsp)
 if [ "$INFO_ACTIVE" = true ] && [ "$INFO_AUDIO" = true ] \
-   && [ "$INFO_HLS_AUDIO" = true ] && [ "$INFO_RTSP_AUDIO" = false ]; then
-  record media-info PASS "active, audio=true, hls_audio=true, rtsp_audio=false"
+   && [ "$INFO_HLS_AUDIO" = true ] && [ "$INFO_RTSP_AUDIO" = true ]; then
+  record media-info PASS "active, audio=true, hls_audio=true, rtsp_audio=true"
 else
   record media-info FAIL "unexpected JSON: $INFO_BODY"
 fi

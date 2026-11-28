@@ -580,7 +580,7 @@ else
   if printf '%s\n' "$RTSP_CODECS" | grep -q 'audio:'; then
     record_info rtsp-audio PRESENT "$RTSP_CODECS"
   else
-    record_info rtsp-audio ABSENT "video-only (arcly 0.8.3 RTSP egress)"
+    record_info rtsp-audio ABSENT "no audio track in the RTSP output"
   fi
 fi
 

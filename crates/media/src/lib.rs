@@ -8,10 +8,11 @@
 //! This crate deliberately contains no HTTP server. The control server serves
 //! the HLS files from [`MediaPlane::hls_dir`] through an authenticated route.
 //!
-//! **Known arcly limits (0.8.3):** RTSP egress and RTSP ANNOUNCE ingest are
-//! video-only. Do not advertise RTSP audio. RTSP playback is unauthenticated
-//! unless an `EgressGate` is wired; phase 9a does not wire one. HLS output is
-//! H.264 + AAC when the publisher sends AAC over RTMP.
+//! **Known arcly limits (0.8.3):** RTSP ANNOUNCE ingest is still video-only.
+//! RTSP egress carries H.264 + AAC through the vendored fork
+//! (`vendor/arcly-stream`). RTSP playback is unauthenticated unless an
+//! `EgressGate` is wired; phase 9a does not wire one. HLS output is H.264 +
+//! AAC when the publisher sends AAC over RTMP.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -542,7 +543,8 @@ pub fn hls_cache_control(file: &str) -> &'static str {
 
 // --------------------------------------------------------------------- media info
 
-/// Audio capability flags. arcly 0.8.3 RTSP egress is video-only.
+/// Audio capability flags. RTSP egress carries AAC via the vendored fork;
+/// RTSP ingest still drops it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaAudio {
     pub hls: bool,
@@ -584,10 +586,11 @@ impl MediaInfo {
                 agent_id,
             ),
             snapshot_url,
-            // HLS carries AAC from an RTMP publisher; RTSP is video-only.
+            // HLS and RTSP both carry AAC from an RTMP publisher. RTSP ingest
+            // still drops AAC; only egress is affected here.
             audio: MediaAudio {
                 hls: true,
-                rtsp: false,
+                rtsp: true,
             },
         }
     }
@@ -764,12 +767,12 @@ rtmp_bind = "127.0.0.1:19350"
             "https://spy.example/api/agents/cam/snapshot"
         );
         assert!(info.audio.hls);
-        assert!(!info.audio.rtsp);
+        assert!(info.audio.rtsp);
 
         let value = serde_json::to_value(&info).unwrap();
         assert_eq!(value["agent_id"], "cam");
         assert_eq!(value["audio"]["hls"], true);
-        assert_eq!(value["audio"]["rtsp"], false);
+        assert_eq!(value["audio"]["rtsp"], true);
         assert_eq!(
             value["hls_url"],
             "https://spy.example/media/hls/cam/tok/index.m3u8"
