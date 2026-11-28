@@ -211,10 +211,13 @@ snapshot_interval_secs = 0
 enabled = false
 rtmp_bind = "0.0.0.0:1935"
 rtsp_bind = "0.0.0.0:8554"
+# rtmps_bind = "0.0.0.0:1936"  # optional TLS RTMP ingest (rtmps://); no plaintext here
+# rtsps_bind = "0.0.0.0:8322"  # optional TLS RTSP egress (rtsps://); no plaintext here
 # hls_dir = "/home/USER/.local/share/screen-spy/hls"  # platform data dir
 # public_base_url = "https://media.example.lan"
 # public_rtsp_url = "rtsp://media.example.lan:8554"
 # public_rtmp_url = "rtmp://media.example.lan:1935"
+# public_rtmps_url = "rtmps://media.example.lan:1936"
 
 [tls]                      # off by default; plain HTTP/ws stays the default
 enabled = false
@@ -248,7 +251,10 @@ screen-spy pki issue --name server --ca ca --server \
 screen-spy pki issue --name agent --ca ca --client --dir ~/.config/screen-spy
 ```
 
-RTSP remains plaintext even when the control plane uses TLS. Under
+RTSP remains plaintext by default even when the control plane uses TLS. Set
+`[media].rtmps_bind` / `[media].rtsps_bind` to serve the live-media plane over
+TLS (see "Live media" and `docs/media-tls.md`); those TLS ports reuse
+`[tls].cert`/`[tls].key` and never accept plaintext. Under
 `client_auth = "required"`, HLS and Home Assistant consumers that cannot present
 a client certificate are rejected; prefer `optional` or a TLS-terminating proxy
 for those clients.
@@ -269,8 +275,8 @@ quality}`, `start_live{fps,max_width,jpeg_quality,audio}`, `stop_live`,
 `start_media{publish_url,fps,max_width,bitrate_kbps,audio}`, `stop_media`,
 `list_segments{limit}`, `get_logs{lines}`, `fetch_segment{name,transfer_id}`,
 `set_retention{days,max_bytes}`. `start_media` is normally issued by the server,
-which mints the URL; agents reject a URL that is not `rtmp://` or does not carry
-the agent id in its stream path.
+which mints the URL; agents reject a URL that is not `rtmp://`/`rtmps://` or does
+not carry the agent id in its stream path.
 
 `screenshot` returns `{jpeg_base64, ts_ms, width, height}`. Missing
 `max_width`/`quality` use the agent's `[snapshot]` defaults; both are clamped.
@@ -348,6 +354,31 @@ Ports 1935/8554 and the HLS route serve live media — firewall them to the
 LAN/VPN. HLS and RTSP playback both require the server token: HLS embeds it in
 the path (browser media elements cannot send auth), and RTSP takes it as Basic
 auth userinfo (password, or the username alone) with `?token=` as a fallback.
+
+### Encrypted media: RTMPS ingest and RTSPS egress
+
+The media plane is plaintext by default. Set `[media].rtmps_bind` to add an
+RTMPS (RTMP-over-TLS) ingest listener and `[media].rtsps_bind` to add an RTSPS
+(RTSP-over-TLS) egress listener. Each TLS port serves exactly one thing and
+**refuses plaintext** — there is no silent downgrade. The plaintext
+`rtmp_bind`/`rtsp_bind` stay bound (default), so firewall them when only the
+encrypted ports should be reachable. Both TLS ports reuse `[tls].cert` and
+`[tls].key`; media TLS is server-auth only (no client certificate). Details are
+in [docs/media-tls.md](docs/media-tls.md).
+
+- Ingest: when `rtmps_bind` is set, `publish_url` (used by `POST /media/start`
+  and the MQTT `media/start` button) mints `rtmps://…` instead of `rtmp://…`.
+  Prefer `public_rtmps_url` to advertise a reachable origin; otherwise the host
+  is derived from `rtmps_bind`. ffmpeg supports `rtmps://` natively, so the
+  agent's publisher just works.
+- Egress: RTSPS is reachable at
+  `rtsps://AGENT_ID:TOKEN@SERVER:<rtsps_port>/live/AGENT_ID` with the same Basic
+  auth as plaintext RTSP. **ffmpeg has no `rtsps` protocol**, so Home
+  Assistant's Generic Camera and ONVIF integrations (both ffmpeg-based) cannot
+  play RTSPS; VLC and other RTSP players that speak RTSP-over-TLS can. The
+  `rtsp_url` advertised by `GET /api/agents/{id}/media` and ONVIF
+  `GetStreamUri` stays plaintext `rtsp://` so those ffmpeg consumers keep
+  working.
 
 ## Home Assistant
 
@@ -458,8 +489,10 @@ RTSP URL ffprobe reads as exactly one H.264 and one AAC.
   own SOAP HTTP port; both must be reachable from the client, and
   `public_base_url` should be set on a multi-homed host so probe replies
   advertise a reachable XAddr.
-- RTSP stays plaintext when the control plane uses TLS, and `client_auth =
+- RTSP stays plaintext unless `[media].rtsps_bind` is set, and `client_auth =
   "required"` blocks HLS/Home Assistant clients that lack a client certificate.
   Use `optional` or terminate TLS for those consumers.
+- RTSPS cannot be decoded by ffmpeg or Home Assistant (ffmpeg has no `rtsps`
+  protocol); it is for VLC and other RTSP-over-TLS players.
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

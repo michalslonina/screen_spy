@@ -18,8 +18,8 @@ use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -170,6 +170,7 @@ pub struct RtspServer {
     bind: SocketAddr,
     /// Egress gate (per-app toggle + play token). `None` = open playback.
     gate: Option<EgressGate>,
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl RtspServer {
@@ -185,6 +186,7 @@ impl RtspServer {
             ingest,
             bind,
             gate: None,
+            tls: None,
         }
     }
 
@@ -194,10 +196,20 @@ impl RtspServer {
         self
     }
 
+    /// Serve **RTSPS** (RTSP over TLS) instead of plaintext RTSP on this port.
+    /// The TLS handshake is always attempted first; plaintext RTSP bytes on the
+    /// port are refused rather than silently downgraded.
+    pub fn with_tls(mut self, config: Arc<rustls::ServerConfig>) -> Self {
+        self.tls = Some(config);
+        self
+    }
+
     /// Accept and serve RTSP connections until `shutdown` fires.
     pub async fn run(self, shutdown: CancellationToken) -> Result<()> {
         let listener = TcpListener::bind(self.bind).await?;
-        info!(bind = %self.bind, "rtsp server listening");
+        let scheme = if self.tls.is_some() { "rtsps" } else { "rtsp" };
+        let tls = self.tls.clone();
+        info!(bind = %self.bind, %scheme, "rtsp server listening");
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -210,9 +222,31 @@ impl RtspServer {
                     let ingest = self.ingest.clone();
                     let gate = self.gate.clone();
                     let shutdown = shutdown.clone();
+                    let tls = tls.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = serve_connection(sock, playback, ingest, gate, shutdown).await {
-                            debug!(%peer, error = %e, "rtsp connection ended");
+                        match tls {
+                            Some(config) => {
+                                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                                match acceptor.accept(sock).await {
+                                    Ok(tls) => {
+                                        if let Err(e) =
+                                            serve_connection(tls, peer, playback, ingest, gate, shutdown)
+                                                .await
+                                        {
+                                            debug!(%peer, error = %e, "rtsps connection ended");
+                                        }
+                                    }
+                                    Err(e) => debug!(%peer, error = %e, "rtsps handshake failed"),
+                                }
+                            }
+                            None => {
+                                if let Err(e) =
+                                    serve_connection(sock, peer, playback, ingest, gate, shutdown)
+                                        .await
+                                {
+                                    debug!(%peer, error = %e, "rtsp connection ended");
+                                }
+                            }
                         }
                     });
                 }
@@ -378,13 +412,17 @@ fn parse_interleaved(transport: &str) -> Option<(u8, u8)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
-async fn serve_connection(
-    mut sock: TcpStream,
+async fn serve_connection<S>(
+    mut sock: S,
+    peer_addr: SocketAddr,
     playback: Arc<dyn PlaybackRegistry>,
     ingest: IngestContext,
     gate: Option<EgressGate>,
     shutdown: CancellationToken,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let mut buf = Vec::with_capacity(2048);
     // A distinct session id per connection (a real server tracks state per id).
     let session = new_session_id();
@@ -397,8 +435,8 @@ async fn serve_connection(
     let mut announce_config: Option<bytes::Bytes> = None;
     // The TCP peer: its IP is the UDP media destination when UDP is negotiated,
     // and the player address handed to the egress gate for token IP-binding.
-    let peer = sock.peer_addr().ok();
-    let peer_ip = peer.map(|a| a.ip());
+    let peer = Some(peer_addr);
+    let peer_ip = Some(peer_addr.ip());
     // Per-track transports negotiated by SETUP and consumed by PLAY/RECORD.
     // Video defaults to interleaved channel 0, audio to channel 2.
     let mut video_udp: Option<UdpMedia> = None;
@@ -648,14 +686,17 @@ async fn serve_connection(
 /// Ingest loop: read TCP-interleaved RTP from a publisher, depacketize channel-0
 /// H.264 into access units, and publish them until the publisher disconnects or
 /// `shutdown` fires. `carry` is any bytes already buffered after RECORD.
-async fn record(
-    mut sock: TcpStream,
+async fn record<S>(
+    mut sock: S,
     session: crate::inbound::PublishSession,
     mut carry: Vec<u8>,
     codec: CodecId,
     config: Option<bytes::Bytes>,
     shutdown: CancellationToken,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + Unpin + Send,
+{
     let mut depack = VideoDepack::new(codec);
     let mut fails = 0u32;
     drain_record(&mut carry, &mut depack, &session, &mut fails, &config)?;
@@ -677,14 +718,17 @@ async fn record(
 /// Ingest loop for **UDP** transport: each datagram on our RTP socket is one RTP
 /// packet — depacketize H.264 and publish. Ends on the publisher's RTSP control
 /// connection closing (TEARDOWN / EOF) or `shutdown`.
-async fn record_udp(
-    mut sock: TcpStream,
+async fn record_udp<S>(
+    mut sock: S,
     session: crate::inbound::PublishSession,
     udp: UdpMedia,
     codec: CodecId,
     config: Option<bytes::Bytes>,
     shutdown: CancellationToken,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + Unpin + Send,
+{
     let mut depack = VideoDepack::new(codec);
     let mut dgram = vec![0u8; 64 * 1024];
     let mut ctl = [0u8; 4096];
@@ -725,14 +769,17 @@ async fn record_udp(
 /// send every packet as a datagram to the player's per-track `client_port`.
 /// Video and audio use independently bound sockets. Stops when the stream ends,
 /// the player closes the RTSP control connection, or shutdown.
-async fn play_udp(
-    mut sock: TcpStream,
+async fn play_udp<S>(
+    mut sock: S,
     playback: &Arc<dyn PlaybackRegistry>,
     key: StreamKey,
     video_udp: Option<UdpMedia>,
     audio_udp: Option<UdpMedia>,
     shutdown: CancellationToken,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + Unpin + Send,
+{
     let handle = playback.get_stream(&key)?;
     let codec = stream_video_codec(&handle);
     // Replay the GOP/instant-start (parameter sets + a keyframe), then live.
@@ -851,14 +898,17 @@ fn drain_record(
 /// Stream `key`'s video (and, when negotiated, AAC audio) as interleaved RTP
 /// until the stream ends, the client disconnects, or `shutdown` fires.
 #[allow(clippy::too_many_arguments)]
-async fn play(
-    mut sock: TcpStream,
+async fn play<S>(
+    mut sock: S,
     playback: &Arc<dyn PlaybackRegistry>,
     key: StreamKey,
     video_channel: u8,
     audio_channel: Option<u8>,
     shutdown: CancellationToken,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin + Send,
+{
     let handle = playback.get_stream(&key)?;
     let codec = stream_video_codec(&handle);
     let packetizer = packetizer_for(codec);
@@ -897,8 +947,8 @@ struct AudioEgress {
 }
 
 /// Streams a stream's frames to one RTSP player as interleaved RTP-over-TCP.
-struct RtspSink<'a> {
-    sock: &'a mut TcpStream,
+struct RtspSink<'a, S> {
+    sock: &'a mut S,
     packetizer: RtpPacketizer,
     /// The negotiated video codec; frames of any other codec are skipped.
     codec: CodecId,
@@ -913,7 +963,10 @@ struct RtspSink<'a> {
 }
 
 #[async_trait::async_trait]
-impl crate::bus::FrameSink for RtspSink<'_> {
+impl<S> crate::bus::FrameSink for RtspSink<'_, S>
+where
+    S: AsyncWrite + Unpin + Send,
+{
     async fn send(&mut self, frame: Arc<MediaFrame>) -> Result<ControlFlow<()>> {
         // A write error means the player disconnected — stop the drive cleanly.
         match send_frame(
@@ -938,8 +991,8 @@ impl crate::bus::FrameSink for RtspSink<'_> {
 /// video channel; AAC (when negotiated) to the audio channel after stripping any
 /// ADTS header. CONFIG frames are skipped for both.
 #[allow(clippy::too_many_arguments)]
-async fn send_frame(
-    sock: &mut TcpStream,
+async fn send_frame<S>(
+    sock: &mut S,
     packetizer: &mut RtpPacketizer,
     codec: CodecId,
     video_channel: u8,
@@ -947,7 +1000,10 @@ async fn send_frame(
     wbuf: &mut Vec<u8>,
     audio: &mut Option<AudioEgress>,
     frame: &MediaFrame,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     if frame.is_video() {
         if frame.codec != codec {
             return Ok(()); // only the negotiated video codec is served
@@ -1001,10 +1057,10 @@ fn frame_interleaved(channel: u8, rtp: &[u8], out: &mut Vec<u8>) {
 /// Read one RTSP request (headers + any `Content-Length` body — e.g. the SDP of
 /// an `ANNOUNCE`) from `sock`, returning `None` on a clean EOF. Bytes past the
 /// request (e.g. interleaved RTP after `RECORD`) stay in `buf`.
-async fn read_request(
-    sock: &mut TcpStream,
-    buf: &mut Vec<u8>,
-) -> Result<Option<(RtspRequest, Vec<u8>)>> {
+async fn read_request<S>(sock: &mut S, buf: &mut Vec<u8>) -> Result<Option<(RtspRequest, Vec<u8>)>>
+where
+    S: AsyncRead + Unpin + Send,
+{
     let mut tmp = [0u8; 1024];
     loop {
         if let Some(end) = find_double_crlf(buf) {
@@ -1441,5 +1497,89 @@ mod tests {
         assert_eq!(track.sample_rate, 48_000);
         assert_eq!(track.channels, 2);
         assert_eq!(&track.asc[..], &[0x11, 0x90]);
+    }
+
+    #[tokio::test]
+    async fn rtsps_describes_over_tls_and_refuses_plaintext() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::sync::CancellationToken;
+
+        let (server_cfg, client_cfg) = crate::protocol::tls_test::pair();
+        let engine = crate::Engine::builder()
+            .application(crate::AppSpec::new("live").gop_cache(8))
+            .build();
+        // A live stream so DESCRIBE resolves rather than returning 404.
+        crate::PublishRegistry::start_publish(
+            engine.as_ref(),
+            &crate::StreamKey::new("live", "cam"),
+        )
+        .await
+        .unwrap();
+
+        // RtspServer::run binds internally, so reserve a free port first.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = probe.local_addr().unwrap();
+        drop(probe);
+
+        let rtsp = RtspServer::new(
+            engine.clone(),
+            crate::inbound::IngestContext::new(engine.clone()),
+            bind,
+        )
+        .with_tls(server_cfg);
+        let shutdown = CancellationToken::new();
+        let run_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move { rtsp.run(run_shutdown).await });
+
+        let mut up = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(bind).await.is_ok() {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(up, "rtsps listener did not bind");
+
+        // TLS handshake + DESCRIBE over the encrypted connection.
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tcp = tokio::net::TcpStream::connect(bind).await.unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        let describe =
+            "DESCRIBE rtsp://h/live/cam RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n";
+        tls.write_all(describe.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !out.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tls.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.starts_with("RTSP/1.0 200"),
+            "unexpected DESCRIBE: {text}"
+        );
+        assert!(text.contains("application/sdp"), "missing SDP: {text}");
+
+        // A plaintext RTSP client on the TLS port must never receive a 200.
+        let mut plain = tokio::net::TcpStream::connect(bind).await.unwrap();
+        plain.write_all(describe.as_bytes()).await.unwrap();
+        let mut pbuf = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            plain.read_to_end(&mut pbuf),
+        )
+        .await;
+        assert!(
+            !String::from_utf8_lossy(&pbuf).starts_with("RTSP/1.0 200"),
+            "plaintext RTSP reached the RTSPS handler"
+        );
+
+        shutdown.cancel();
+        let _ = task.await;
     }
 }

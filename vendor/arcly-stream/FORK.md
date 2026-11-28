@@ -9,7 +9,8 @@
 ## Local changes
 
 All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`,
-`src/codec/av1.rs`, and `Cargo.toml` (one new dependency).
+`src/protocol/rtmp/mod.rs`, `src/protocol/mod.rs`, `src/codec/av1.rs`, and
+`Cargo.toml`.
 
 1. `src/protocol/rtp.rs`: new `AacPacketizer` (RFC 3640 AAC-hbr egress) plus a
    `MAX_AAC_AU_SIZE` constant. It carries one raw AAC access unit per RTP
@@ -66,3 +67,29 @@ All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`,
 4. `Cargo.toml`: adds the `base64 = "0.22"` dependency (already pinned by the
    workspace) so `egress.rs` can decode the `Authorization: Basic` header. No
    other dependencies change.
+
+5. `src/protocol/rtmp/mod.rs`: optional **RTMPS ingest**. `RtmpHandler` gains a
+   `with_tls(Arc<rustls::ServerConfig>)` builder; when set, each accepted TCP
+   stream is wrapped in a `tokio_rustls::server::TlsStream` before the normal
+   RTMP handshake and session state machine run over it. A TLS port never falls
+   back to plaintext: the TLS handshake is always attempted first, so a
+   plaintext RTMP client (C0/C1 bytes) is refused by the handshake.
+   `handle_connection` is now generic over `AsyncRead + AsyncWrite + Unpin` and
+   splits with `tokio::io::split` so both `TcpStream` and `TlsStream<TcpStream>`
+   drive the same session code.
+
+6. `src/protocol/rtsp/egress.rs`: optional **RTSPS egress**. `RtspServer` gains
+   a `with_tls(Arc<rustls::ServerConfig>)` builder; when set, accepted TCP
+   streams are wrapped in `TlsStream` before the `OPTIONS → DESCRIBE → SETUP →
+   PLAY` state machine (and the ANNOUNCE/RECORD ingest path) run over them.
+   Plaintext RTSP on the TLS port is refused by the TLS handshake. The whole
+   egress/ingest stack (`serve_connection`, `read_request`, `record`,
+   `record_udp`, `play`, `play_udp`, `RtspSink`, `send_frame`) is now generic
+   over `AsyncRead + AsyncWrite + Unpin + Send`; the peer `SocketAddr` is passed
+   in from the accept loop instead of read back from `TcpStream::peer_addr`,
+   which `TlsStream` does not expose.
+
+7. `Cargo.toml`: adds `rustls = "0.23"` (ring provider, TLS 1.2/1.3, no default
+   features) and `tokio-rustls = "0.26"` for the TLS listeners, plus `rcgen`
+   as a dev-dependency so the fork's own unit tests can mint a self-signed
+   certificate and exercise a real TLS handshake.

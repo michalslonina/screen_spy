@@ -65,8 +65,20 @@ pub fn default_hls_dir() -> PathBuf {
 #[serde(default)]
 pub struct MediaConfig {
     pub enabled: bool,
+    /// Plaintext RTMP ingest port. Serves `rtmp://`; always bound when the
+    /// plane is enabled.
     pub rtmp_bind: String,
+    /// Plaintext RTSP egress/ingest port. Serves `rtsp://`; always bound when
+    /// the plane is enabled.
     pub rtsp_bind: String,
+    /// Optional TLS RTMP ingest port (`rtmps://`). When set, this port serves
+    /// RTMP over TLS and refuses plaintext RTMP. `rtmp_bind` keeps serving
+    /// plaintext RTMP; firewall it if only RTMPS is wanted.
+    pub rtmps_bind: Option<String>,
+    /// Optional TLS RTSP egress port (`rtsps://`). When set, this port serves
+    /// RTSP over TLS and refuses plaintext RTSP. `rtsp_bind` keeps serving
+    /// plaintext RTSP (what ffmpeg and Home Assistant consume).
+    pub rtsps_bind: Option<String>,
     pub hls_dir: PathBuf,
     /// Public origin for HLS/snapshot links, e.g. `https://screen-spy.lan`.
     /// When absent, the media endpoint returns relative HLS paths.
@@ -78,6 +90,10 @@ pub struct MediaConfig {
     /// When absent, `publish_url` derives one from `rtmp_bind` and the request
     /// `Host` header.
     pub public_rtmp_url: Option<String>,
+    /// Public RTMPS origin agents publish to, e.g.
+    /// `rtmps://screen-spy.lan:1936`. Used when `rtmps_bind` is set; when
+    /// absent, `publish_url` derives one from `rtmps_bind`.
+    pub public_rtmps_url: Option<String>,
 }
 
 impl Default for MediaConfig {
@@ -86,10 +102,13 @@ impl Default for MediaConfig {
             enabled: false,
             rtmp_bind: DEFAULT_RTMP_BIND.to_string(),
             rtsp_bind: DEFAULT_RTSP_BIND.to_string(),
+            rtmps_bind: None,
+            rtsps_bind: None,
             hls_dir: default_hls_dir(),
             public_base_url: None,
             public_rtsp_url: None,
             public_rtmp_url: None,
+            public_rtmps_url: None,
         }
     }
 }
@@ -102,12 +121,15 @@ impl MediaConfig {
             r#"
 # [media]                    # live H.264/AAC plane; off by default
 # enabled = false
-# rtmp_bind = "{DEFAULT_RTMP_BIND}"
-# rtsp_bind = "{DEFAULT_RTSP_BIND}"
+# rtmp_bind = "{DEFAULT_RTMP_BIND}"     # plaintext RTMP ingest (rtmp://)
+# rtsp_bind = "{DEFAULT_RTSP_BIND}"     # plaintext RTSP egress (rtsp://)
+# rtmps_bind = "0.0.0.0:1936"  # optional TLS RTMP ingest (rtmps://); no plaintext here
+# rtsps_bind = "0.0.0.0:8322"  # optional TLS RTSP egress (rtsps://); no plaintext here
 # hls_dir = "{}"
 # public_base_url = "https://screen-spy.example.lan"
 # public_rtsp_url = "rtsp://screen-spy.example.lan:8554"
 # public_rtmp_url = "rtmp://screen-spy.example.lan:1935"
+# public_rtmps_url = "rtmps://screen-spy.example.lan:1936"
 "#,
             default_hls_dir().display()
         )
@@ -118,6 +140,46 @@ fn parse_bind(value: &str, field: &str) -> Result<SocketAddr> {
     value
         .parse()
         .with_context(|| format!("invalid {field} {value:?} (expected host:port)"))
+}
+
+/// The TLS binds may only be set when the server handed the plane a rustls
+/// `ServerConfig` (built from `[tls].cert`/`[tls].key`). A TLS bind without key
+/// material is a config error, not a silent plaintext downgrade.
+pub fn validate_tls_binds(config: &MediaConfig, has_server_config: bool) -> Result<()> {
+    if (config.rtmps_bind.is_some() || config.rtsps_bind.is_some()) && !has_server_config {
+        anyhow::bail!(
+            "[media] rtmps_bind/rtsps_bind require [tls].cert and [tls].key \
+             (the media plane reuses them; no client certificate is required)"
+        );
+    }
+    Ok(())
+}
+
+/// Spawn one RTSP egress/ingest server task under the plane's shared shutdown
+/// token. A listener fault marks the plane failed and cancels the token so the
+/// server shuts down instead of silently losing the listener.
+fn spawn_rtsp_server(
+    mut rtsp: RtspServer,
+    label: &'static str,
+    publish_secret: &str,
+    shutdown: &CancellationToken,
+    failed: &Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    if !publish_secret.is_empty() {
+        rtsp = rtsp.with_gate(egress_gate(publish_secret));
+    }
+    let token = shutdown.clone();
+    let failed = failed.clone();
+    tokio::spawn(async move {
+        match rtsp.run(token.clone()).await {
+            Ok(()) => info!("{label} stopped"),
+            Err(err) => {
+                error!(error = %err, "{label} failed");
+                failed.store(true, Ordering::SeqCst);
+                token.cancel();
+            }
+        }
+    })
 }
 
 /// A started live media plane.
@@ -140,9 +202,21 @@ impl MediaPlane {
         config: MediaConfig,
         publish_secret: &str,
         shutdown: CancellationToken,
+        tls: Option<Arc<rustls::ServerConfig>>,
     ) -> Result<Arc<Self>> {
         let rtmp_bind = parse_bind(&config.rtmp_bind, "rtmp_bind")?;
         let rtsp_bind = parse_bind(&config.rtsp_bind, "rtsp_bind")?;
+        let rtmps_bind = config
+            .rtmps_bind
+            .as_deref()
+            .map(|value| parse_bind(value, "rtmps_bind"))
+            .transpose()?;
+        let rtsps_bind = config
+            .rtsps_bind
+            .as_deref()
+            .map(|value| parse_bind(value, "rtsps_bind"))
+            .transpose()?;
+        validate_tls_binds(&config, tls.is_some())?;
         let hls_dir = config.hls_dir.clone();
         std::fs::create_dir_all(&hls_dir)
             .with_context(|| format!("creating HLS directory {}", hls_dir.display()))?;
@@ -157,7 +231,11 @@ impl MediaPlane {
         if !publish_secret.is_empty() {
             builder = builder.authenticator(TokenAuthenticator::new(publish_secret));
         }
-        let engine = builder.protocol(RtmpHandler::new(rtmp_bind)).build();
+        builder = builder.protocol(RtmpHandler::new(rtmp_bind));
+        if let (Some(bind), Some(tls)) = (rtmps_bind, tls.clone()) {
+            builder = builder.protocol(RtmpHandler::new(bind).with_tls(tls));
+        }
+        let engine = builder.build();
 
         let failed = Arc::new(AtomicBool::new(false));
         let mut tasks = Vec::new();
@@ -171,9 +249,9 @@ impl MediaPlane {
             let failed = failed.clone();
             tasks.push(tokio::spawn(async move {
                 match engine.serve_registered(token.clone()).await {
-                    Ok(()) => info!("rtmp ingest stopped"),
+                    Ok(()) => info!("rtmp/rtmps ingest stopped"),
                     Err(err) => {
-                        error!(error = %err, "rtmp ingest failed");
+                        error!(error = %err, "rtmp/rtmps ingest failed");
                         failed.store(true, Ordering::SeqCst);
                         token.cancel();
                     }
@@ -185,26 +263,27 @@ impl MediaPlane {
         // gated with the server shared token; when the token is empty the gate
         // is omitted, matching the publish authenticator's permit-all default.
         {
-            let mut rtsp = RtspServer::new(
-                engine.clone(),
-                IngestContext::new(engine.clone()),
-                rtsp_bind,
-            );
-            if !publish_secret.is_empty() {
-                rtsp = rtsp.with_gate(egress_gate(publish_secret));
+            tasks.push(spawn_rtsp_server(
+                RtspServer::new(
+                    engine.clone(),
+                    IngestContext::new(engine.clone()),
+                    rtsp_bind,
+                ),
+                "rtsp server",
+                publish_secret,
+                &shutdown,
+                &failed,
+            ));
+            if let (Some(bind), Some(tls)) = (rtsps_bind, tls) {
+                tasks.push(spawn_rtsp_server(
+                    RtspServer::new(engine.clone(), IngestContext::new(engine.clone()), bind)
+                        .with_tls(tls),
+                    "rtsps server",
+                    publish_secret,
+                    &shutdown,
+                    &failed,
+                ));
             }
-            let token = shutdown.clone();
-            let failed = failed.clone();
-            tasks.push(tokio::spawn(async move {
-                match rtsp.run(token.clone()).await {
-                    Ok(()) => info!("rtsp server stopped"),
-                    Err(err) => {
-                        error!(error = %err, "rtsp server failed");
-                        failed.store(true, Ordering::SeqCst);
-                        token.cancel();
-                    }
-                }
-            }));
         }
 
         // One HLS packager per live stream.
@@ -220,6 +299,8 @@ impl MediaPlane {
         info!(
             rtmp = %rtmp_bind,
             rtsp = %rtsp_bind,
+            rtmps = ?rtmps_bind,
+            rtsps = ?rtsps_bind,
             hls = %hls_dir.display(),
             "live media plane started"
         );
@@ -530,13 +611,16 @@ fn with_userinfo(base: &str, userinfo: &str) -> String {
 /// Lifetime of a server-minted RTMP publish token.
 pub const PUBLISH_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
 
-/// Build the RTMP publish URL an agent should push to.
+/// Build the RTMP(S) publish URL an agent should push to.
 ///
-/// Prefers `public_rtmp_url`; otherwise derives `rtmp://<host>:<port from
-/// rtmp_bind>`, using the request `Host` when the bind address is unspecified
-/// (`0.0.0.0`/`[::]`). The token is minted with [`mint_publish_token`] and
-/// expires after [`PUBLISH_TOKEN_TTL_SECS`]. Returns an error when no usable
-/// RTMP address can be derived; the error never contains the token.
+/// When `rtmps_bind` is set the URL is `rtmps://` (RTMP over TLS, the encrypted
+/// ingest path); otherwise it stays `rtmp://`. Prefers the matching
+/// `public_rtmps_url`/`public_rtmp_url`; otherwise derives the scheme, host, and
+/// port from `rtmps_bind`/`rtmp_bind`, using the request `Host` when the bind
+/// address is unspecified (`0.0.0.0`/`[::]`). The token is minted with
+/// [`mint_publish_token`] and expires after [`PUBLISH_TOKEN_TTL_SECS`]. Returns
+/// an error when no usable address can be derived; the error never contains the
+/// token.
 pub fn publish_url(
     config: &MediaConfig,
     secret: &str,
@@ -551,19 +635,29 @@ pub fn publish_url(
     let token = mint_publish_token(secret, agent_id, expires_at);
     let path = format!("/{APP_NAME}/{agent_id}?token={token}");
 
-    if let Some(base) = config
-        .public_rtmp_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|base| !base.is_empty())
-    {
+    let (scheme, public_url, bind, bind_field) = if config.rtmps_bind.is_some() {
+        (
+            "rtmps",
+            config.public_rtmps_url.as_deref(),
+            config.rtmps_bind.as_deref().unwrap_or_default(),
+            "rtmps_bind",
+        )
+    } else {
+        (
+            "rtmp",
+            config.public_rtmp_url.as_deref(),
+            config.rtmp_bind.as_str(),
+            "rtmp_bind",
+        )
+    };
+
+    if let Some(base) = public_url.map(str::trim).filter(|base| !base.is_empty()) {
         return Ok(join_url(base, &path));
     }
 
-    let addr: SocketAddr = config
-        .rtmp_bind
+    let addr: SocketAddr = bind
         .parse()
-        .map_err(|_| anyhow::anyhow!("invalid rtmp_bind; cannot derive a publish URL"))?;
+        .map_err(|_| anyhow::anyhow!("invalid {bind_field}; cannot derive a publish URL"))?;
     let host = if addr.ip().is_unspecified() {
         fallback_host
             .map(host_only)
@@ -578,7 +672,7 @@ pub fn publish_url(
     } else {
         host
     };
-    Ok(format!("rtmp://{host}:{}{path}", addr.port()))
+    Ok(format!("{scheme}://{host}:{}{path}", addr.port()))
 }
 
 /// Redact a publish URL's token for logging. Both the URL and its token are
@@ -672,10 +766,13 @@ mod tests {
             enabled: true,
             rtmp_bind: "127.0.0.1:1935".into(),
             rtsp_bind: "127.0.0.1:8554".into(),
+            rtmps_bind: None,
+            rtsps_bind: None,
             hls_dir: PathBuf::from("/tmp/screen-spy-hls"),
             public_base_url: None,
             public_rtsp_url: None,
             public_rtmp_url: None,
+            public_rtmps_url: None,
         }
     }
 
@@ -685,13 +782,19 @@ mod tests {
         assert!(!cfg.enabled);
         assert_eq!(cfg.rtmp_bind, DEFAULT_RTMP_BIND);
         assert_eq!(cfg.rtsp_bind, DEFAULT_RTSP_BIND);
+        assert!(cfg.rtmps_bind.is_none());
+        assert!(cfg.rtsps_bind.is_none());
         assert!(cfg.hls_dir.ends_with("screen-spy/hls"));
         assert!(cfg.public_base_url.is_none());
         assert!(cfg.public_rtsp_url.is_none());
         assert!(cfg.public_rtmp_url.is_none());
+        assert!(cfg.public_rtmps_url.is_none());
         let example = MediaConfig::example_toml();
         assert!(example.contains("# [media]"));
         assert!(example.contains("# enabled = false"));
+        assert!(example.contains("rtmps_bind"));
+        assert!(example.contains("rtsps_bind"));
+        assert!(example.contains("public_rtmps_url"));
         assert!(example.contains("public_rtmp_url"));
     }
 
@@ -948,11 +1051,70 @@ rtmp_bind = "127.0.0.1:19350"
         let redacted = redact_publish_url(url);
         assert!(!redacted.contains("supersecret"));
         assert_eq!(redacted, "rtmp://spy.lan:1935/live/cam?token=REDACTED");
+        // The scheme does not matter: rtmps URLs redact the same way.
+        let tls = "rtmps://spy.lan:1936/live/cam?token=supersecret";
+        let redacted_tls = redact_publish_url(tls);
+        assert!(!redacted_tls.contains("supersecret"));
+        assert_eq!(redacted_tls, "rtmps://spy.lan:1936/live/cam?token=REDACTED");
         // A URL with no token is unchanged.
         assert_eq!(
             redact_publish_url("rtmp://spy.lan:1935/live/cam"),
             "rtmp://spy.lan:1935/live/cam"
         );
+    }
+
+    #[cfg_attr(test, test)]
+    fn publish_url_uses_rtmps_when_rtmps_bind_is_set() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let mut cfg = config();
+        cfg.rtmps_bind = Some("127.0.0.1:1936".into());
+        cfg.public_rtmps_url = Some("rtmps://spy.example:1936/".into());
+        let url = publish_url(&cfg, "secret", "cam", None, now).unwrap();
+        assert!(
+            url.starts_with("rtmps://spy.example:1936/live/cam?token="),
+            "unexpected url: {url}"
+        );
+
+        // A concrete rtmps_bind is used verbatim when no public origin is set.
+        cfg.public_rtmps_url = None;
+        cfg.rtmps_bind = Some("192.168.0.10:19360".into());
+        let url = publish_url(&cfg, "secret", "cam", None, now).unwrap();
+        assert!(url.starts_with("rtmps://192.168.0.10:19360/live/cam?token="));
+
+        // A wildcard rtmps_bind borrows the request Host and keeps the TLS port.
+        cfg.rtmps_bind = Some("0.0.0.0:1936".into());
+        let url = publish_url(&cfg, "secret", "cam", Some("spy.lan:8787"), now).unwrap();
+        assert!(url.starts_with("rtmps://spy.lan:1936/live/cam?token="));
+
+        // The minted token still verifies against the agent's stream key.
+        let token = url.rsplit_once("token=").unwrap().1;
+        assert!(
+            TokenAuthenticator::new("secret")
+                .verify(&stream_key("cam"), token)
+                .is_ok(),
+            "rtmps publish token must verify"
+        );
+    }
+
+    #[cfg_attr(test, test)]
+    fn tls_binds_require_a_server_config() {
+        let plain = config();
+        assert!(validate_tls_binds(&plain, false).is_ok());
+        assert!(validate_tls_binds(&plain, true).is_ok());
+
+        let mut rtmps = config();
+        rtmps.rtmps_bind = Some("0.0.0.0:1936".into());
+        assert!(validate_tls_binds(&rtmps, false).is_err());
+        assert!(validate_tls_binds(&rtmps, true).is_ok());
+
+        let mut rtsps = config();
+        rtsps.rtsps_bind = Some("0.0.0.0:8322".into());
+        assert!(validate_tls_binds(&rtsps, false).is_err());
+        assert!(validate_tls_binds(&rtsps, true).is_ok());
     }
 
     fn gate_runtime() -> tokio::runtime::Runtime {
@@ -1024,13 +1186,17 @@ rtmp_bind = "127.0.0.1:19350"
                 enabled: true,
                 rtmp_bind: "127.0.0.1:0".into(),
                 rtsp_bind: "127.0.0.1:0".into(),
+                rtmps_bind: None,
+                rtsps_bind: None,
                 hls_dir: dir.clone(),
                 public_base_url: None,
                 public_rtsp_url: None,
                 public_rtmp_url: None,
+                public_rtmps_url: None,
             };
             let token = CancellationToken::new();
-            let plane = MediaPlane::start(cfg, "secret", token.clone()).expect("media plane start");
+            let plane =
+                MediaPlane::start(cfg, "secret", token.clone(), None).expect("media plane start");
             tokio::time::sleep(Duration::from_millis(250)).await;
             assert!(!plane.failed(), "media listeners failed to start");
             token.cancel();
@@ -1090,6 +1256,14 @@ rtmp_bind = "127.0.0.1:19350"
             (
                 "publish_urls_are_redacted_for_logs",
                 publish_urls_are_redacted_for_logs,
+            ),
+            (
+                "publish_url_uses_rtmps_when_rtmps_bind_is_set",
+                publish_url_uses_rtmps_when_rtmps_bind_is_set,
+            ),
+            (
+                "tls_binds_require_a_server_config",
+                tls_binds_require_a_server_config,
             ),
             (
                 "rtsp_gate_denies_without_a_token",

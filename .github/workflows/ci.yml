@@ -8,6 +8,7 @@
 #     scripts/media-e2e.sh          RTMP -> HLS, server only
 #     scripts/cli-e2e.sh            CLI against a real server + synthetic agent
 #     scripts/agent-media-e2e.sh    agent-driven RTMP -> HLS + RTSP
+#     scripts/media-tls-e2e.sh      RTMPS ingest + RTSPS egress, no downgrade
 #     scripts/tls-e2e.sh            HTTPS/mTLS control plane, wss agents, HLS
 #     scripts/ha-mqtt-e2e.sh        Home Assistant MQTT bridge + test broker
 #     scripts/onvif-e2e.sh          ONVIF discovery + SOAP + RTSP playback
@@ -140,6 +141,10 @@ jobs:
       - name: scripts/agent-media-e2e.sh
         timeout-minutes: 25
         run: bash scripts/agent-media-e2e.sh
+
+      - name: scripts/media-tls-e2e.sh
+        timeout-minutes: 25
+        run: bash scripts/media-tls-e2e.sh
 
       - name: scripts/tls-e2e.sh
         timeout-minutes: 25

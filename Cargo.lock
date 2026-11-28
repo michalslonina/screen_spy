@@ -145,10 +145,13 @@ dependencies = [
  "dashmap",
  "memchr",
  "prometheus",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
 ]
@@ -3248,6 +3251,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arcly-stream",
+ "rustls",
  "screen-spy-common",
  "serde",
  "serde_json",

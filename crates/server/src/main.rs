@@ -8,8 +8,8 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use screen_spy_server::{
-    build_router, build_server_config, mqtt, onvif, ClientAuth, Hub, MediaConfig, MediaPlane,
-    MqttConfig, OnvifConfig, TlsConfig,
+    build_media_server_config, build_router, build_server_config, mqtt, onvif, ClientAuth, Hub,
+    MediaConfig, MediaPlane, MqttConfig, OnvifConfig, TlsConfig,
 };
 
 const DEFAULT_BIND: &str = "0.0.0.0:8787";
@@ -189,7 +189,15 @@ async fn serve(
     hub.set_media_config(media_config.clone());
 
     let media = if media_config.enabled {
-        let plane = MediaPlane::start(media_config.clone(), &token, cancel.clone())
+        let media_tls = if media_config.rtmps_bind.is_some() || media_config.rtsps_bind.is_some() {
+            Some(
+                build_media_server_config(&tls_config)
+                    .context("building [media] TLS configuration from [tls].cert/key")?,
+            )
+        } else {
+            None
+        };
+        let plane = MediaPlane::start(media_config.clone(), &token, cancel.clone(), media_tls)
             .context("starting live media plane")?;
         hub.set_media(plane.clone());
         // A listener bind fault happens inside the spawned task; give it a
@@ -246,10 +254,17 @@ async fn serve(
             );
         }
         if media_config.enabled {
-            warn!(
-                "RTSP remains plaintext on its configured port; only the control plane and HLS \
-                 use TLS"
-            );
+            if media_config.rtmps_bind.is_none() && media_config.rtsps_bind.is_none() {
+                warn!(
+                    "RTSP remains plaintext on its configured port; only the control plane and HLS \
+                     use TLS"
+                );
+            } else {
+                info!(
+                    "live media uses TLS listeners (RTMPS/RTSPS); plaintext RTMP/RTSP ports \
+                     remain available unless firewalled"
+                );
+            }
         }
         if bind.starts_with("0.0.0.0") {
             warn!(

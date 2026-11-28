@@ -20,6 +20,12 @@ toml = "0.9"
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
 # Pinned exactly: the phase-9 gate proved 0.8.3 specifically. Do not float.
 arcly-stream = { version = "=0.8.3", features = [
     "rtmp",

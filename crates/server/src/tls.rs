@@ -104,6 +104,39 @@ pub fn build_server_config(cfg: &TlsConfig) -> Result<Arc<ServerConfig>> {
     Ok(Arc::new(config))
 }
 
+/// Build a **server-auth-only** rustls configuration for the media plane,
+/// reusing `[tls].cert`/`[tls].key`. Media TLS never requires a client
+/// certificate (ffmpeg publishers and RTSP players do not present one), so this
+/// always calls `with_no_client_auth()`. `[tls].enabled` is not consulted here:
+/// the control plane may stay plain HTTP while the media plane runs RTMPS/RTSPS.
+pub fn build_media_server_config(cfg: &TlsConfig) -> Result<Arc<ServerConfig>> {
+    let cert_path = cfg
+        .cert
+        .as_deref()
+        .context("[media] rtmps_bind/rtsps_bind requires tls.cert")?;
+    let key_path = cfg
+        .key
+        .as_deref()
+        .context("[media] rtmps_bind/rtsps_bind requires tls.key")?;
+
+    let provider = provider();
+    let versions: &[&'static SupportedProtocolVersion] =
+        match cfg.min_version.unwrap_or(TlsVersion::Tls12) {
+            TlsVersion::Tls12 => &[&rustls::version::TLS12, &rustls::version::TLS13],
+            TlsVersion::Tls13 => &[&rustls::version::TLS13],
+        };
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .context("selecting the configured TLS protocol versions")?;
+    let certs = load_certificates(cert_path)?;
+    let key = load_private_key(key_path)?;
+    let config = builder
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("installing the media TLS certificate and key")?;
+    Ok(Arc::new(config))
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod tests {
     use std::path::PathBuf;
@@ -142,11 +175,30 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "test-support")]
+    #[cfg_attr(test, test)]
+    fn media_tls_config_builds_from_tls_cert_and_key() {
+        let dir = temp_dir("media-tls");
+        let pki = super::test_support::generate(&dir, &["localhost"]).unwrap();
+        // `client_auth = required` is irrelevant to the media plane: it always
+        // builds server-auth-only, so the config must succeed anyway.
+        let config = build_media_server_config(&pki.tls_config(crate::ClientAuth::Required))
+            .expect("media TLS config");
+        drop(config);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "test-support")]
     pub(crate) fn cases() -> Vec<(&'static str, fn())> {
-        vec![(
-            "tls_build_fails_on_missing_files",
-            tls_build_fails_on_missing_files,
-        )]
+        vec![
+            (
+                "tls_build_fails_on_missing_files",
+                tls_build_fails_on_missing_files,
+            ),
+            (
+                "media_tls_config_builds_from_tls_cert_and_key",
+                media_tls_config_builds_from_tls_cert_and_key,
+            ),
+        ]
     }
 }
 

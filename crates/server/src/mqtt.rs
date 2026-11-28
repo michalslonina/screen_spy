@@ -920,10 +920,28 @@ pub fn redacted_command(command: &Command) -> Value {
 }
 
 /// The MQTT bridge has no HTTP `Host` header to fall back on. When
-/// `public_rtmp_url` is unset and `rtmp_bind` is a wildcard address,
-/// [`screen_spy_media::publish_url`] would return a loopback URL the remote
-/// agent cannot reach, so refuse instead.
+/// `public_rtmp_url`/`public_rtmps_url` is unset and the matching bind is a
+/// wildcard address, [`screen_spy_media::publish_url`] would return a loopback
+/// URL the remote agent cannot reach, so refuse instead.
 fn media_start_needs_public_rtmp(config: &screen_spy_media::MediaConfig) -> bool {
+    // RTMPS is preferred when configured; otherwise the plaintext RTMP path.
+    if config.rtmps_bind.is_some() {
+        let has_public = config
+            .public_rtmps_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some();
+        if has_public {
+            return false;
+        }
+        return config
+            .rtmps_bind
+            .as_deref()
+            .and_then(|bind| bind.parse::<std::net::SocketAddr>().ok())
+            .map(|addr| addr.ip().is_unspecified())
+            .unwrap_or(false);
+    }
     let has_public = config
         .public_rtmp_url
         .as_deref()
@@ -952,8 +970,9 @@ fn media_start_command(hub: &Hub, agent_id: &str) -> Result<Command, String> {
     }
     if media_start_needs_public_rtmp(config) {
         return Err(
-            "media public_rtmp_url is not configured; MQTT cannot infer a reachable \
-             RTMP host (set [media].public_rtmp_url, or rtmp_bind to a concrete address)"
+            "media public_rtmp_url/public_rtmps_url is not configured; MQTT cannot infer a \
+             reachable RTMP(S) host (set [media].public_rtmp_url or [media].public_rtmps_url, \
+             or rtmp_bind/rtmps_bind to a concrete address)"
                 .to_string(),
         );
     }
@@ -1725,6 +1744,24 @@ pub(crate) mod tests {
         assert!(!media_start_needs_public_rtmp(&config));
     }
 
+    #[cfg_attr(test, test)]
+    fn media_start_guard_flags_rtmps_wildcard_binds() {
+        let mut config = screen_spy_media::MediaConfig {
+            enabled: true,
+            rtmp_bind: "0.0.0.0:1935".into(),
+            rtmps_bind: Some("0.0.0.0:1936".into()),
+            ..Default::default()
+        };
+        assert!(media_start_needs_public_rtmp(&config));
+        config.public_rtmps_url = Some("rtmps://spy.lan:1936".into());
+        assert!(!media_start_needs_public_rtmp(&config));
+        config.public_rtmps_url = None;
+        config.rtmps_bind = Some("192.168.0.10:1936".into());
+        assert!(!media_start_needs_public_rtmp(&config));
+        config.rtmps_bind = Some("not-an-address".into());
+        assert!(!media_start_needs_public_rtmp(&config));
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn cases() -> Vec<(&'static str, fn())> {
         vec![
@@ -1760,6 +1797,10 @@ pub(crate) mod tests {
             (
                 "media_start_guard_flags_only_wildcard_binds",
                 media_start_guard_flags_only_wildcard_binds,
+            ),
+            (
+                "media_start_guard_flags_rtmps_wildcard_binds",
+                media_start_guard_flags_rtmps_wildcard_binds,
             ),
         ]
     }

@@ -63,7 +63,10 @@ Media service: `GetProfiles`, `GetVideoSources`,
 
 `GetStreamUri` returns the media plane's RTSP URL for the requested profile
 token (server token embedded as Basic userinfo, exactly as `rtsp_url()` builds
-it): `rtsp://<agent>:<token>@<server>:8554/live/<agent>`. `GetSnapshotUri`
+it): `rtsp://<agent>:<token>@<server>:8554/live/<agent>`. It stays plaintext
+`rtsp://` even when `[media].rtsps_bind` is set, because Home Assistant's ONVIF
+integration decodes with ffmpeg, which has no `rtsps` protocol; see
+[docs/media-tls.md](media-tls.md). `GetSnapshotUri`
 returns the control-plane snapshot endpoint with the token in the query:
 `http://<server>:8787/api/agents/<agent>/snapshot?token=<token>`. An unknown
 profile token is a SOAP fault (`ter:InvalidArgVal`), as is an unsupported

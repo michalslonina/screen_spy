@@ -51,7 +51,7 @@ use async_trait::async_trait;
 use chunk::{ChunkReader, ChunkWriter, RtmpMessage};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -107,6 +107,7 @@ pub struct RtmpHandler {
     max_connections: usize,
     playback: Option<Arc<dyn PlaybackRegistry>>,
     gate: Option<EgressGate>,
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl RtmpHandler {
@@ -117,7 +118,16 @@ impl RtmpHandler {
             max_connections: 1024,
             playback: None,
             gate: None,
+            tls: None,
         }
+    }
+
+    /// Serve **RTMPS** (RTMP over TLS) instead of plaintext RTMP on this port.
+    /// The TLS handshake is always attempted first; plaintext RTMP bytes on the
+    /// port are refused rather than silently downgraded.
+    pub fn with_tls(mut self, config: Arc<rustls::ServerConfig>) -> Self {
+        self.tls = Some(config);
+        self
     }
 
     /// Cap the number of concurrent connections (default 1024).
@@ -162,7 +172,8 @@ impl crate::inbound::InboundProtocol for RtmpHandler {
         ctx: crate::inbound::IngestContext,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        info!(addr = %self.addr, "rtmp handler listening");
+        let scheme = if self.tls.is_some() { "rtmps" } else { "rtmp" };
+        info!(addr = %self.addr, %scheme, "rtmp handler listening");
         // Per-connection sessions own their own multi-stream state machine, so
         // the handler talks to the registry directly rather than a single
         // PublishSession; the ergonomic session path is shown in the
@@ -170,6 +181,7 @@ impl crate::inbound::InboundProtocol for RtmpHandler {
         let registry = Arc::clone(ctx.registry());
         let playback = self.playback.clone();
         let gate = self.gate.clone();
+        let tls = self.tls.clone();
         crate::protocol::run_tcp_ingest_server(
             self.addr,
             self.max_connections,
@@ -178,9 +190,31 @@ impl crate::inbound::InboundProtocol for RtmpHandler {
                 let registry = Arc::clone(&registry);
                 let playback = playback.clone();
                 let gate = gate.clone();
+                let tls = tls.clone();
                 async move {
-                    if let Err(e) = handle_connection(sock, peer, registry, playback, gate).await {
-                        warn!(%peer, error = %e, "rtmp session ended with error");
+                    match tls {
+                        Some(config) => {
+                            let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                            match acceptor.accept(sock).await {
+                                Ok(tls) => {
+                                    if let Err(e) =
+                                        handle_connection(tls, peer, registry, playback, gate).await
+                                    {
+                                        warn!(%peer, error = %e, "rtmps session ended with error");
+                                    }
+                                }
+                                Err(e) => {
+                                    debug!(%peer, error = %e, "rtmps handshake failed");
+                                }
+                            }
+                        }
+                        None => {
+                            if let Err(e) =
+                                handle_connection(sock, peer, registry, playback, gate).await
+                            {
+                                warn!(%peer, error = %e, "rtmp session ended with error");
+                            }
+                        }
                     }
                 }
             },
@@ -190,16 +224,19 @@ impl crate::inbound::InboundProtocol for RtmpHandler {
 }
 
 /// Handshake, split the socket, and run the session state machine.
-async fn handle_connection(
-    mut sock: TcpStream,
+async fn handle_connection<S>(
+    mut sock: S,
     peer: SocketAddr,
     registry: Arc<dyn PublishRegistry>,
     playback: Option<Arc<dyn PlaybackRegistry>>,
     gate: Option<EgressGate>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     handshake::accept(&mut sock).await?;
     debug!(%peer, "rtmp handshake complete");
-    let (read_half, write_half) = sock.into_split();
+    let (read_half, write_half) = tokio::io::split(sock);
     let mut session = Session::new(
         ChunkReader::new(read_half),
         ChunkWriter::new(write_half),
@@ -890,5 +927,74 @@ mod tests {
         assert_eq!(cfg.pps.len(), 1);
         assert_eq!(cfg.sps[0][0] & 0x1F, 7);
         assert_eq!(cfg.pps[0][0] & 0x1F, 8);
+    }
+
+    #[tokio::test]
+    async fn rtmps_completes_handshake_over_tls_and_refuses_plaintext() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::sync::CancellationToken;
+
+        const HANDSHAKE: usize = 1536;
+        let (server_cfg, client_cfg) = crate::protocol::tls_test::pair();
+        let engine = Engine::builder()
+            .application(AppSpec::new("live").gop_cache(8))
+            .build();
+
+        // RtmpHandler::serve binds internally, so reserve a free port first.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = probe.local_addr().unwrap();
+        drop(probe);
+
+        let handler = RtmpHandler::new(bind).with_tls(server_cfg);
+        let shutdown = CancellationToken::new();
+        let serve_shutdown = shutdown.clone();
+        let engine_for_serve = engine.clone();
+        let task = tokio::spawn(async move {
+            let _ = engine_for_serve
+                .serve(vec![Box::new(handler)], serve_shutdown)
+                .await;
+        });
+
+        let mut up = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(bind).await.is_ok() {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(up, "rtmps listener did not bind");
+
+        // RTMP simple handshake over TLS: C0 + C1, read S0 + S1 + S2, send C2.
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tcp = tokio::net::TcpStream::connect(bind).await.unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        tls.write_all(&[0x03]).await.unwrap(); // C0
+        tls.write_all(&[0u8; HANDSHAKE]).await.unwrap(); // C1
+        let mut s0 = [0u8; 1];
+        tls.read_exact(&mut s0).await.unwrap();
+        assert_eq!(s0[0], 0x03, "RTMPS S0 version");
+        let mut s1 = [0u8; HANDSHAKE];
+        tls.read_exact(&mut s1).await.unwrap();
+        let mut s2 = [0u8; HANDSHAKE];
+        tls.read_exact(&mut s2).await.unwrap();
+        tls.write_all(&s1).await.unwrap(); // C2 echoes S1
+
+        // A plaintext RTMP client on the TLS port must never receive S0.
+        let mut plain = tokio::net::TcpStream::connect(bind).await.unwrap();
+        plain.write_all(&[0x03]).await.unwrap();
+        plain.write_all(&[0u8; HANDSHAKE]).await.unwrap();
+        let mut first = [0u8; 1];
+        // Closed or timed out without a response is also a refusal; only a
+        // byte that is a valid RTMP S0 (0x03) proves plaintext was served.
+        if let Ok(Ok(1)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), plain.read(&mut first)).await
+        {
+            assert_ne!(first[0], 0x03, "plaintext RTMP reached the RTMPS handler");
+        }
+
+        shutdown.cancel();
+        let _ = task.await;
     }
 }

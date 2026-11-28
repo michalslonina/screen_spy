@@ -54,10 +54,14 @@ pub(crate) fn frame_due(last_elapsed_secs: Option<f32>, fps: f32) -> bool {
 }
 
 /// Validate a server-issued publish URL without parsing the token. The stream
-/// path must contain the agent id as one segment.
+/// path must contain the agent id as one segment. `rtmps://` is accepted in
+/// addition to `rtmp://`: the server mints the scheme, and ffmpeg supports both.
 pub(crate) fn validate_publish_url(url: &str, agent_id: &str) -> Result<()> {
-    let Some(rest) = url.strip_prefix("rtmp://") else {
-        bail!("publish_url must start with rtmp://");
+    let Some(rest) = url
+        .strip_prefix("rtmps://")
+        .or_else(|| url.strip_prefix("rtmp://"))
+    else {
+        bail!("publish_url must start with rtmp:// or rtmps://");
     };
     let (authority, tail) = match rest.find('/') {
         Some(index) => (&rest[..index], &rest[index..]),
@@ -499,11 +503,16 @@ pub(crate) mod tests {
     fn publish_url_validation_requires_rtmp_and_the_agent_path() {
         assert!(validate_publish_url("rtmp://spy.lan:1935/live/cam?token=abc", "cam").is_ok());
         assert!(validate_publish_url("rtmp://spy.lan/live/cam", "cam").is_ok());
+        assert!(validate_publish_url("rtmps://spy.lan:1936/live/cam?token=abc", "cam").is_ok());
+        assert!(validate_publish_url("rtmps://spy.lan/live/cam", "cam").is_ok());
         assert!(validate_publish_url("http://spy.lan/live/cam", "cam").is_err());
+        assert!(validate_publish_url("https://spy.lan/live/cam", "cam").is_err());
         assert!(validate_publish_url("rtmp://spy.lan/live/other?token=x", "cam").is_err());
+        assert!(validate_publish_url("rtmps://spy.lan/live/other?token=x", "cam").is_err());
         // The id must be a path segment, not merely somewhere in the query.
         assert!(validate_publish_url("rtmp://spy.lan/live/x?token=cam", "cam").is_err());
         assert!(validate_publish_url("rtmp:///live/cam", "cam").is_err());
+        assert!(validate_publish_url("rtmps:///live/cam", "cam").is_err());
     }
 
     #[cfg_attr(test, test)]
@@ -512,6 +521,11 @@ pub(crate) mod tests {
         let redacted = redact_url(line);
         assert!(!redacted.contains("supersecret"));
         assert!(redacted.contains("token=REDACTED"));
+        // rtmps:// URLs are redacted the same way.
+        let tls = "rtmps://spy.lan:1936/live/cam?token=supersecret: connection refused";
+        let redacted_tls = redact_url(tls);
+        assert!(!redacted_tls.contains("supersecret"));
+        assert!(redacted_tls.contains("token=REDACTED"));
         assert_eq!(redact_url("no url here"), "no url here");
     }
 

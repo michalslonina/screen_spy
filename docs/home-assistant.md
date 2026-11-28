@@ -233,6 +233,11 @@ With `[tls].enabled = true`, change the still and HLS URLs from `http://` to
 still requires Basic auth (or `?token=`); only the control plane and HLS use
 TLS.
 
+Home Assistant cannot use the media plane's RTSPS listener (`[media].rtsps_bind`):
+its Generic Camera and ONVIF integrations both decode with ffmpeg, which has no
+`rtsps` protocol. Keep `rtsp_bind` reachable for Home Assistant; RTSPS is for
+VLC and other RTSP-over-TLS players (see [media-tls.md](media-tls.md)).
+
 Generic Camera's **Verify SSL certificate** option only understands the public
 trust store. For a private CA, either import `ca.crt` into the Home Assistant
 container's trust store (for example
