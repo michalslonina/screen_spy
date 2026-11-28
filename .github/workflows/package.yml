@@ -235,10 +235,16 @@ jobs:
             portable)
               docker run --rm -v "$PWD/dist:/pkg:ro" "${{ matrix.image }}" sh -c '
                 set -eu
+                # The tarball carries no dependencies; install the agent's
+                # measured runtime libs, then extract every archive (a single
+                # tar -xzf with a glob only unpacks the first one).
+                apt-get update -qq
+                apt-get install -y -qq libgbm1 libwayland-client0 libxcb1 ffmpeg >/dev/null
                 mkdir -p /tmp/portable
-                tar -xzf /pkg/*.tar.gz -C /tmp/portable
-                find /tmp/portable -type f -name "screen-spy*" -executable \
-                  -exec {} --version \;
+                for t in /pkg/*.tar.gz; do tar -xzf "$t" -C /tmp/portable; done
+                for bin in $(find /tmp/portable -type f -name "screen-spy*" -executable); do
+                  "$bin" --version
+                done
               '
               ;;
           esac

@@ -1,0 +1,90 @@
+# Maintainer: Michal Slonina <michal.slonina@gmail.com>
+# Binary repackage of the prebuilt screen-spy portable tarballs (Ubuntu 24.04 /
+# glibc 2.39 baseline). Nothing here builds from source: each package_*()
+# extracts the release tarball the package.yml workflow produces and installs
+# its FHS tree with the same 0640/0750/0755 modes. One PKGBUILD, three split
+# packages, mirroring packaging/rpm/screen-spy.spec.
+#
+# Only tag pushes publish release tarballs (see package.yml's release job), so
+# pkgver is always a plain X.Y.Z and needs no `~` translation. Keep it on the
+# latest tag.
+#
+# depends maps the measured NEEDED set (see packaging/rpm/build-rpm.sh) to Arch
+# package names; every NEEDED soname is covered. A new one must be mapped here.
+#   ld-linux/libc/libm  -> glibc
+#   libgcc_s.so.1       -> libgcc      (rpm: libgcc; NOT pulled by Arch's glibc)
+#   libgbm.so.1         -> mesa        (rpm: mesa-libgbm)
+#   libwayland-client.so.0 -> wayland  (rpm: libwayland-client)
+#   libxcb.so.1         -> libxcb
+#   ffmpeg (agent only; spawned for VP9/Opus capture and encoding)
+pkgname=('screen-spy-server' 'screen-spy' 'screen-spy-agent')
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Self-hosted screen capture and live view'
+arch=('x86_64')
+url='https://github.com/michalslonina/screen_spy'
+license=('GPL-3.0-or-later')
+# The binaries ship pre-stripped (cargo --profile dist, strip="symbols"), so
+# there is no debug information for a debug package; !debug mirrors the rpm
+# spec's `%global debug_package %{nil}`.
+options=('!debug')
+source=(
+  "screen-spy-server-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/screen-spy-server-${pkgver}-x86_64.tar.gz"
+  "screen-spy-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/screen-spy-${pkgver}-x86_64.tar.gz"
+  "screen-spy-agent-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/screen-spy-agent-${pkgver}-x86_64.tar.gz"
+)
+# The tarballs are produced by the same package.yml release job at tag time, so
+# their checksums are not known when this file is committed. SKIP is deliberate.
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+package_screen-spy-server() {
+  pkgdesc='Self-hosted control server for screen-spy'
+  depends=('glibc' 'libgcc')
+  # The server statically links the vendored arcly-stream fork, which is MIT;
+  # its text is installed as MIT-arcly-stream.txt.
+  license=('GPL-3.0-or-later' 'MIT')
+  backup=('etc/screen-spy/server.toml')
+
+  cd "$srcdir/screen-spy-server-$pkgver"
+
+  install -Dm755 usr/bin/screen-spy-server "$pkgdir/usr/bin/screen-spy-server"
+  install -Dm644 usr/lib/systemd/system/screen-spy-server.service \
+    "$pkgdir/usr/lib/systemd/system/screen-spy-server.service"
+  install -Dm644 usr/lib/sysusers.d/screen-spy.conf \
+    "$pkgdir/usr/lib/sysusers.d/screen-spy.conf"
+  install -Dm644 usr/share/licenses/screen-spy-server/GPL-3.0-or-later.txt \
+    "$pkgdir/usr/share/licenses/screen-spy-server/GPL-3.0-or-later.txt"
+  install -Dm644 usr/share/licenses/screen-spy-server/MIT-arcly-stream.txt \
+    "$pkgdir/usr/share/licenses/screen-spy-server/MIT-arcly-stream.txt"
+  install -Dm644 INSTALL "$pkgdir/usr/share/doc/screen-spy-server/INSTALL"
+
+  install -d -m750 "$pkgdir/etc/screen-spy"
+  install -m640 etc/screen-spy/server.toml "$pkgdir/etc/screen-spy/server.toml"
+  install -d -m750 "$pkgdir/var/lib/screen-spy"
+}
+
+package_screen-spy() {
+  pkgdesc='Command-line client for a screen-spy server'
+  depends=('glibc' 'libgcc')
+
+  cd "$srcdir/screen-spy-$pkgver"
+
+  install -Dm755 usr/bin/screen-spy "$pkgdir/usr/bin/screen-spy"
+  install -Dm644 usr/share/licenses/screen-spy/GPL-3.0-or-later.txt \
+    "$pkgdir/usr/share/licenses/screen-spy/GPL-3.0-or-later.txt"
+  install -Dm644 INSTALL "$pkgdir/usr/share/doc/screen-spy/INSTALL"
+}
+
+package_screen-spy-agent() {
+  pkgdesc='Capture agent for screen-spy'
+  depends=('glibc' 'libgcc' 'ffmpeg' 'mesa' 'wayland' 'libxcb')
+
+  cd "$srcdir/screen-spy-agent-$pkgver"
+
+  install -Dm755 usr/bin/screen-spy-agent "$pkgdir/usr/bin/screen-spy-agent"
+  install -Dm644 usr/lib/systemd/user/screen-spy-agent.service \
+    "$pkgdir/usr/lib/systemd/user/screen-spy-agent.service"
+  install -Dm644 usr/share/licenses/screen-spy-agent/GPL-3.0-or-later.txt \
+    "$pkgdir/usr/share/licenses/screen-spy-agent/GPL-3.0-or-later.txt"
+  install -Dm644 INSTALL "$pkgdir/usr/share/doc/screen-spy-agent/INSTALL"
+}

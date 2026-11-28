@@ -48,6 +48,7 @@ Per-format scripts are dropped in by later agents:
 | Debian/Ubuntu | `deb/build-deb.sh` | three `.deb` |
 | RPM | `rpm/build-rpm.sh` | three `.rpm` |
 | tarball | `portable/build-portable.sh` | three `.tar.gz` |
+| Arch | `arch/PKGBUILD` | three `.pkg.tar.zst`, built from the release tarballs (not in CI) |
 
 The contract each format script implements:
 
@@ -63,6 +64,12 @@ The RPM build splits the version pair (`0.1.0~git<sha>` → `Version: 0.1.0`,
 `Release: 0.git<sha>`), because RPM has no `~`. `screen-spy-agent` requires
 `ffmpeg`, which on Fedora comes from RPM Fusion — stock Fedora only ships
 `ffmpeg-free`, and that cannot encode the H.264 the live view uses.
+
+The tarball build maps the same `~` to `-` for the filename and top-level
+directory (`0.1.0~git<sha>` → `0.1.0-git<sha>`), so an untagged build is a
+recognisable pre-release that still sorts below the tagged `X.Y.Z`. The Arch
+PKGBUILD only ever sees a tagged `X.Y.Z`, because only tag pushes attach
+tarballs to a GitHub Release.
 
 ## Version scheme
 
