@@ -148,6 +148,7 @@ fn real_main() -> Result<()> {
     tls.validate()?;
     mqtt.validate()?;
     onvif.validate()?;
+    media.validate()?;
     // A missing or invalid `[mqtt]` ca/cert/key file is a startup error, not a
     // silent retry loop: build the client TLS configuration once up front.
     if mqtt.enabled && mqtt.tls {

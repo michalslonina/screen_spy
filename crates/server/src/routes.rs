@@ -205,7 +205,8 @@ async fn get_media(
     let fallback_host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
-    let info = plane.media_info(&hub.token, &agent_id, fallback_host);
+    let now_secs = screen_spy_common::now_ms() / 1000;
+    let info = plane.media_info(&hub.token, &agent_id, fallback_host, now_secs);
     let mut value = match serde_json::to_value(info) {
         Ok(value) => value,
         Err(err) => {

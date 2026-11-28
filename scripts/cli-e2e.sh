@@ -183,6 +183,19 @@ else:
 ' "$2"
 }
 
+codecs_of_json() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("parse-error")
+    sys.exit(0)
+print(" ".join("%s:%s" % (s.get("codec_type", ""), s.get("codec_name", ""))
+               for s in d.get("streams", [])))
+'
+}
+
 agent_online() {
   local body
   body=$("$CLI_BIN" --config "$CLI_CFG" --json agents 2>>"$LOG") || return 1
@@ -450,6 +463,32 @@ if capture "cli media info" "$CLI_BIN" --config "$CLI_CFG" media info "$AGENT"; 
   fi
 else
   record media-info FAIL "media info exited nonzero"
+fi
+
+# The returned RTSP URL carries an agent-scoped token, never the master secret,
+# and must play while the agent is still publishing.
+if printf '%s' "$RTSP_URL" | grep -q '^rtsp://' \
+   && ! printf '%s' "$RTSP_URL" | grep -qF "$SECRET"; then
+  record media-rtsp-url-no-secret PASS "rtsp_url carries an agent-scoped token"
+else
+  record media-rtsp-url-no-secret FAIL "rtsp_url=[$RTSP_URL]"
+fi
+
+capture "cli media rtsp ffprobe" timeout 15 \
+  ffprobe -v error -rtsp_transport tcp -i "$RTSP_URL" \
+  -show_entries stream=codec_type,codec_name -of json
+if [ $? -ne 0 ]; then
+  record rtsp-video FAIL "ffprobe could not read the returned RTSP URL"
+  record rtsp-audio FAIL "ffprobe could not read the returned RTSP URL"
+else
+  CODECS=$(codecs_of_json "$CAPTURE_OUT")
+  printf 'returned rtsp codecs: %s\n' "$CODECS" >>"$LOG"
+  [ "$(printf '%s\n' "$CODECS" | grep -o 'video:h264' | wc -l)" -eq 1 ] \
+    && record rtsp-video PASS "exactly one video:h264" \
+    || record rtsp-video FAIL "want one video:h264, saw [$CODECS]"
+  [ "$(printf '%s\n' "$CODECS" | grep -o 'audio:aac' | wc -l)" -eq 1 ] \
+    && record rtsp-audio PASS "exactly one audio:aac" \
+    || record rtsp-audio FAIL "want one audio:aac, saw [$CODECS]"
 fi
 
 # ─────────────────────── RTSP DESCRIBE gate (no SDP) ────────────────────────

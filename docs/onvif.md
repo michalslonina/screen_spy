@@ -7,9 +7,10 @@ stream without the MQTT bridge. Off by default; enable `[onvif]` and `[media]`.
 One ONVIF **device** represents the whole server. Each connected agent is one
 **profile** whose token is the agent id, so the ONVIF credential is the RTSP
 pair: username is the agent id, password is the server token. The token is
-never logged and never appears in a SOAP response body except as the RTSP URL's
-Basic userinfo / snapshot `?token=` (the same URL forms the media plane already
-emits).
+never logged. `GetStreamUri` returns the media plane's RTSP URL, whose Basic
+userinfo carries a signed, agent-scoped playback token rather than the server
+token; `GetSnapshotUri` still carries the server token in the `?token=` query
+(the same URL forms the media plane already emits).
 
 ## Configuration
 
@@ -62,10 +63,12 @@ Media service: `GetProfiles`, `GetVideoSources`,
 `GetServiceCapabilities`, `GetStreamUri`, `GetSnapshotUri`.
 
 `GetStreamUri` returns the media plane's RTSP URL for the requested profile
-token (server token embedded as Basic userinfo, exactly as `rtsp_url()` builds
-it): `rtsp://<agent>:<token>@<server>:8554/live/<agent>`. The RTSP playback
+token (a signed, agent-scoped playback token embedded as Basic userinfo,
+exactly as `rtsp_url()` builds it):
+`rtsp://<agent>:<token>@<server>:8554/live/<agent>`. The RTSP playback
 gate checks that token on DESCRIBE, SETUP, and PLAY (an unauthenticated
-DESCRIBE is 401 with no SDP). It stays plaintext
+DESCRIBE is 401 with no SDP); the master server token is not embedded and
+still works as an admin/back-compat credential. The URL stays plaintext
 `rtsp://` even when `[media].rtsps_bind` is set, because Home Assistant's ONVIF
 integration decodes with ffmpeg, which has no `rtsps` protocol; see
 [docs/media-tls.md](media-tls.md). `GetSnapshotUri`

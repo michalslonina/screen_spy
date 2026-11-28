@@ -11,9 +11,10 @@
 //! **Known arcly limits (0.8.3):** RTSP ANNOUNCE ingest is still video-only.
 //! RTSP egress carries H.264 + AAC through the vendored fork
 //! (`vendor/arcly-stream`). RTSP playback is gated by an `EgressGate` that
-//! requires either the server shared token (constant-time, matching the HLS
-//! URL) or a signed per-agent token minted with [`mint_publish_token`]. HLS
-//! output is H.264 + AAC when the publisher sends AAC over RTMP.
+//! requires either the server shared token (constant-time, the admin path) or
+//! a signed per-agent token minted with [`mint_playback_token`]. Playback URLs
+//! handed to viewers carry the signed agent-scoped form, never the master
+//! token. HLS output is H.264 + AAC when the publisher sends AAC over RTMP.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,13 @@ pub struct MediaConfig {
     /// `rtmps://screen-spy.lan:1936`. Used when `rtmps_bind` is set; when
     /// absent, `publish_url` derives one from `rtmps_bind`.
     pub public_rtmps_url: Option<String>,
+    /// Lifetime of server-minted RTSP playback tokens, in seconds. `0` (the
+    /// default) mints tokens that never expire, so a Home Assistant Generic
+    /// Camera URL copied once keeps working. A positive value mints tokens
+    /// that expire that many seconds after minting; the user must re-copy the
+    /// URL after expiry. Revoking a non-expiring token means rotating the
+    /// server token, since those URLs carry no expiry deadline.
+    pub playback_token_ttl_secs: u64,
 }
 
 impl Default for MediaConfig {
@@ -109,11 +117,20 @@ impl Default for MediaConfig {
             public_rtsp_url: None,
             public_rtmp_url: None,
             public_rtmps_url: None,
+            playback_token_ttl_secs: 0,
         }
     }
 }
 
 impl MediaConfig {
+    /// Validate the `[media]` token settings. A non-zero
+    /// `playback_token_ttl_secs` must be representable as a future Unix
+    /// timestamp when added to the current wall clock; a value that would
+    /// overflow the token's expiry field is a startup error.
+    pub fn validate(&self) -> Result<()> {
+        validate_playback_token_ttl(self.playback_token_ttl_secs)
+    }
+
     /// Commented `[media]` example for `server.toml`. The table is disabled by
     /// default; uncomment it to run the live plane.
     pub fn example_toml() -> String {
@@ -130,6 +147,7 @@ impl MediaConfig {
 # public_rtsp_url = "rtsp://screen-spy.example.lan:8554"
 # public_rtmp_url = "rtmp://screen-spy.example.lan:1935"
 # public_rtmps_url = "rtmps://screen-spy.example.lan:1936"
+# playback_token_ttl_secs = 0  # RTSP playback token lifetime (0 = never expires)
 "#,
             default_hls_dir().display()
         )
@@ -334,14 +352,18 @@ impl MediaPlane {
         publish_url(&self.config, secret, agent_id, fallback_host, now_ms)
     }
 
-    /// Media URLs and audio capabilities for one agent.
+    /// Media URLs and audio capabilities for one agent. The RTSP URL embeds a
+    /// signed, agent-scoped playback token (never the master `token`); the HLS
+    /// URL keeps the master token in its path because media elements cannot
+    /// send an auth header.
     pub fn media_info(
         &self,
         token: &str,
         agent_id: &str,
         fallback_host: Option<&str>,
+        now_secs: u64,
     ) -> MediaInfo {
-        MediaInfo::new(&self.config, token, agent_id, fallback_host)
+        MediaInfo::new(&self.config, token, agent_id, fallback_host, now_secs)
     }
 
     /// Await the protocol tasks after `shutdown` is cancelled. Bounded so a
@@ -481,17 +503,75 @@ pub fn mint_publish_token(secret: &str, agent_id: &str, expires_at: u64) -> Stri
     TokenAuthenticator::new(secret).sign(&stream_key(agent_id), expires_at)
 }
 
+/// Sentinel expiry for a non-expiring signed token. arcly's
+/// [`TokenAuthenticator`] treats `now > expiry` as expired, so `0` would already
+/// be expired; `u64::MAX` can never be reached by the wall clock and is the
+/// correct "never".
+pub const NON_EXPIRING_EXPIRY: u64 = u64::MAX;
+
+/// App name the playback tokens are signed under.
+///
+/// The signed message arcly's [`TokenAuthenticator`] covers is
+/// `"app/stream:expiry"`, with no notion of direction. Signing a playback token
+/// over the publish key (`live/<agent>`) would therefore make every viewer URL a
+/// valid **publish** credential for that agent, letting whoever holds a playback
+/// URL inject video into a child's live stream. Playback tokens are signed over
+/// this separate app instead, so the two credentials cannot stand in for each
+/// other; the publish path only ever verifies `live/<agent>`.
+pub const PLAYBACK_TOKEN_APP: &str = "screen-spy-play";
+
+/// The key a playback token is signed over: [`PLAYBACK_TOKEN_APP`]/`<agent>`.
+fn playback_signing_key(agent_id: &str) -> StreamKey {
+    StreamKey::new(PLAYBACK_TOKEN_APP, agent_id)
+}
+
+/// Mint an agent-scoped RTSP playback token in the existing signed-token format
+/// (`<expiry>:<hex-sig>`, signed over [`playback_signing_key`]). `ttl_secs == 0`
+/// mints a non-expiring token; otherwise the token is valid for `ttl_secs`
+/// seconds from `now_secs`.
+pub fn mint_playback_token(secret: &str, agent_id: &str, ttl_secs: u64, now_secs: u64) -> String {
+    let expires_at = if ttl_secs == 0 {
+        NON_EXPIRING_EXPIRY
+    } else {
+        now_secs.saturating_add(ttl_secs)
+    };
+    TokenAuthenticator::new(secret).sign(&playback_signing_key(agent_id), expires_at)
+}
+
+/// Reject a playback-token TTL that would overflow the signed token's Unix-time
+/// expiry field when added to the current wall clock. `0` (never expires) is
+/// always valid.
+pub fn validate_playback_token_ttl(ttl_secs: u64) -> Result<()> {
+    if ttl_secs != 0 && now_unix_secs().checked_add(ttl_secs).is_none() {
+        anyhow::bail!(
+            "[media] playback_token_ttl_secs is too large: adding it to the current \
+             Unix time overflows the token expiry field"
+        );
+    }
+    Ok(())
+}
+
+/// Seconds since the Unix epoch, saturating to 0 before 1970.
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Build the RTSP egress gate.
 ///
 /// Playback is allowed only when the requested stream is under [`APP_NAME`]
 /// with a valid agent id AND the presented credential is one of:
 ///
-/// 1. the server's shared token (constant-time, matching the HLS URL), or
-/// 2. a signed token minted with [`mint_publish_token`] for exactly that
-///    stream key.
+/// 1. the server's shared token (constant-time, the admin/back-compat path), or
+/// 2. a signed token minted with [`mint_playback_token`] for exactly that
+///    agent, under the playback signing domain ([`PLAYBACK_TOKEN_APP`]).
 ///
-/// The raw shared token is the master credential (HLS already embeds it); the
-/// signed token path is the scoped form that cannot unlock a different agent.
+/// The raw shared token is the master credential; the signed token is the
+/// scoped form embedded in every playback URL the server returns, so it cannot
+/// unlock a different agent — and, because it is signed over a different key
+/// than a publish token, it cannot be replayed as a publish credential either.
 pub fn egress_gate(server_token: &str) -> EgressGate {
     let secret = server_token.to_string();
     Arc::new(move |key, presented, _peer| {
@@ -507,7 +587,7 @@ pub fn egress_gate(server_token: &str) -> EgressGate {
                 return true;
             }
             TokenAuthenticator::new(secret.as_str())
-                .verify(&key, &presented)
+                .verify(&playback_signing_key(key.stream_id.as_str()), &presented)
                 .is_ok()
         })
     })
@@ -549,9 +629,10 @@ pub fn host_only(authority: &str) -> &str {
 ///
 /// Uses `public_rtsp_url` when configured; otherwise derives one from
 /// `rtsp_bind`. An unspecified bind host (`0.0.0.0`/`[::]`) falls back to the
-/// request host, then `127.0.0.1`. The server token is embedded as Basic-auth
+/// request host, then `127.0.0.1`. The token is embedded as Basic-auth
 /// userinfo (`agent_id:token`) so the URL is directly usable by ffmpeg and
-/// Home Assistant; clients that cannot send Basic auth may instead append
+/// Home Assistant; callers pass the agent-scoped signed playback token, never
+/// the master token. Clients that cannot send Basic auth may instead append
 /// `?token=<token>` (the documented fallback).
 pub fn rtsp_url(
     public_rtsp_url: Option<&str>,
@@ -723,11 +804,15 @@ pub struct MediaInfo {
 impl MediaInfo {
     /// Build the media descriptor. The HLS URL embeds the server token in its
     /// path because browser media elements cannot send an Authorization header.
+    /// The RTSP URL embeds a signed, agent-scoped playback token minted with
+    /// [`mint_playback_token`] instead of the master token, so a viewer that
+    /// receives the URL cannot replay it against another agent's stream.
     pub fn new(
         config: &MediaConfig,
         token: &str,
         agent_id: &str,
         fallback_host: Option<&str>,
+        now_secs: u64,
     ) -> Self {
         let base = config.public_base_url.as_deref();
         let snapshot_path = format!("/api/agents/{agent_id}/snapshot");
@@ -735,6 +820,8 @@ impl MediaInfo {
             Some(base) => join_url(base, &snapshot_path),
             None => snapshot_path,
         };
+        let playback =
+            mint_playback_token(token, agent_id, config.playback_token_ttl_secs, now_secs);
         Self {
             agent_id: agent_id.to_string(),
             hls_url: hls_url(base, agent_id, token, "index.m3u8"),
@@ -743,7 +830,7 @@ impl MediaInfo {
                 &config.rtsp_bind,
                 fallback_host,
                 agent_id,
-                token,
+                &playback,
             ),
             snapshot_url,
             // HLS and RTSP both carry AAC from an RTMP publisher. RTSP ingest
@@ -773,7 +860,18 @@ mod tests {
             public_rtsp_url: None,
             public_rtmp_url: None,
             public_rtmps_url: None,
+            playback_token_ttl_secs: 0,
         }
+    }
+
+    /// Extract the token (password) from an `rtsp://agent:token@host/...` URL,
+    /// matching how the vendored RTSP egress parses Basic auth: it splits the
+    /// userinfo at the first `:` and treats the remainder as the token.
+    fn rtsp_userinfo_token(url: &str) -> Option<String> {
+        let rest = url.split_once("://")?.1;
+        let authority = rest.split('/').next()?;
+        let userinfo = authority.rsplit_once('@')?.0;
+        userinfo.split_once(':').map(|(_, token)| token.to_string())
     }
 
     #[cfg_attr(test, test)]
@@ -789,6 +887,7 @@ mod tests {
         assert!(cfg.public_rtsp_url.is_none());
         assert!(cfg.public_rtmp_url.is_none());
         assert!(cfg.public_rtmps_url.is_none());
+        assert_eq!(cfg.playback_token_ttl_secs, 0);
         let example = MediaConfig::example_toml();
         assert!(example.contains("# [media]"));
         assert!(example.contains("# enabled = false"));
@@ -796,6 +895,7 @@ mod tests {
         assert!(example.contains("rtsps_bind"));
         assert!(example.contains("public_rtmps_url"));
         assert!(example.contains("public_rtmp_url"));
+        assert!(example.contains("playback_token_ttl_secs"));
     }
 
     #[cfg_attr(test, test)]
@@ -811,6 +911,7 @@ rtmp_bind = "127.0.0.1:19350"
         assert_eq!(cfg.rtmp_bind, "127.0.0.1:19350");
         assert_eq!(cfg.rtsp_bind, DEFAULT_RTSP_BIND);
         assert!(cfg.hls_dir.ends_with("screen-spy/hls"));
+        assert_eq!(cfg.playback_token_ttl_secs, 0);
     }
 
     #[cfg_attr(test, test)]
@@ -942,18 +1043,33 @@ rtmp_bind = "127.0.0.1:19350"
         let mut cfg = config();
         cfg.public_base_url = Some("https://spy.example/".into());
         cfg.public_rtsp_url = Some("rtsp://spy.example:8554".into());
-        let info = MediaInfo::new(&cfg, "tok", "cam", None);
+        let info = MediaInfo::new(&cfg, "tok", "cam", None, now_unix_secs());
         assert_eq!(
             info.hls_url,
             "https://spy.example/media/hls/cam/tok/index.m3u8"
         );
-        assert_eq!(info.rtsp_url, "rtsp://cam:tok@spy.example:8554/live/cam");
         assert_eq!(
             info.snapshot_url,
             "https://spy.example/api/agents/cam/snapshot"
         );
         assert!(info.audio.hls);
         assert!(info.audio.rtsp);
+
+        // The RTSP URL carries a signed agent-scoped token, never "tok".
+        assert!(
+            info.rtsp_url.starts_with("rtsp://cam:"),
+            "unexpected rtsp_url: {}",
+            info.rtsp_url
+        );
+        assert!(!info.rtsp_url.contains("tok"), "master token leaked");
+        let playback = rtsp_userinfo_token(&info.rtsp_url).expect("userinfo token");
+        assert!(TokenAuthenticator::new("tok")
+            .verify(&playback_signing_key("cam"), &playback)
+            .is_ok());
+        // The playback domain is not the publish domain: this URL cannot publish.
+        assert!(TokenAuthenticator::new("tok")
+            .verify(&stream_key("cam"), &playback)
+            .is_err());
 
         let value = serde_json::to_value(&info).unwrap();
         assert_eq!(value["agent_id"], "cam");
@@ -967,10 +1083,26 @@ rtmp_bind = "127.0.0.1:19350"
 
     #[cfg_attr(test, test)]
     fn media_info_is_relative_without_public_origins() {
-        let info = MediaInfo::new(&config(), "tok", "cam", Some("spy.lan:8787"));
+        let info = MediaInfo::new(
+            &config(),
+            "tok",
+            "cam",
+            Some("spy.lan:8787"),
+            now_unix_secs(),
+        );
         assert_eq!(info.hls_url, "/media/hls/cam/tok/index.m3u8");
         assert_eq!(info.snapshot_url, "/api/agents/cam/snapshot");
-        assert_eq!(info.rtsp_url, "rtsp://cam:tok@127.0.0.1:8554/live/cam");
+        assert!(
+            info.rtsp_url.starts_with("rtsp://cam:"),
+            "unexpected rtsp_url: {}",
+            info.rtsp_url
+        );
+        assert!(info.rtsp_url.ends_with("@127.0.0.1:8554/live/cam"));
+        assert!(!info.rtsp_url.contains("tok"));
+        let playback = rtsp_userinfo_token(&info.rtsp_url).expect("userinfo token");
+        assert!(TokenAuthenticator::new("tok")
+            .verify(&playback_signing_key("cam"), &playback)
+            .is_ok());
     }
 
     #[cfg_attr(test, test)]
@@ -1137,11 +1269,11 @@ rtmp_bind = "127.0.0.1:19350"
     #[cfg_attr(test, test)]
     fn rtsp_gate_denies_a_token_for_another_agent() {
         let gate = egress_gate("server-token");
-        let other = mint_publish_token("server-token", "other", 9_999_999_999);
+        let other = mint_playback_token("server-token", "other", 0, now_unix_secs());
         gate_runtime().block_on(async {
             assert!(!gate(stream_key("cam"), Some(other), None).await);
             // A token minted for the right agent but the wrong app is denied.
-            let right_agent = mint_publish_token("server-token", "cam", 9_999_999_999);
+            let right_agent = mint_playback_token("server-token", "cam", 0, now_unix_secs());
             let wrong_app = StreamKey::new("elsewhere", "cam");
             assert!(!gate(wrong_app, Some(right_agent), None).await);
             // An invalid agent id is denied even with the raw shared token.
@@ -1153,13 +1285,151 @@ rtmp_bind = "127.0.0.1:19350"
     #[cfg_attr(test, test)]
     fn rtsp_gate_allows_the_right_pair() {
         let gate = egress_gate("server-token");
-        let signed = mint_publish_token("server-token", "cam", 9_999_999_999);
+        let signed = mint_playback_token("server-token", "cam", 0, now_unix_secs());
         gate_runtime().block_on(async {
             // The raw server shared token (the HLS-consistent master credential).
             assert!(gate(stream_key("cam"), Some("server-token".to_string()), None).await);
-            // A signed token minted for exactly this stream.
+            // A signed playback token minted for exactly this agent.
             assert!(gate(stream_key("cam"), Some(signed), None).await);
         });
+    }
+
+    #[cfg_attr(test, test)]
+    fn playback_tokens_and_publish_tokens_do_not_interchange() {
+        // Both are HMAC-signed with the same secret over the same
+        // `app/stream:expiry` message, so the signing domain is what keeps a
+        // playback URL from doubling as a publish credential.
+        let playback = mint_playback_token("server-token", "cam", 0, now_unix_secs());
+        let publish = mint_publish_token("server-token", "cam", 9_999_999_999);
+        let auth = TokenAuthenticator::new("server-token");
+
+        // The publish path (arcly's builder authenticator, keyed on live/<agent>)
+        // rejects a playback token.
+        assert!(auth.verify(&stream_key("cam"), &playback).is_err());
+        assert!(auth.verify(&stream_key("cam"), &publish).is_ok());
+
+        // The gate rejects a publish token.
+        let gate = egress_gate("server-token");
+        gate_runtime().block_on(async {
+            assert!(!gate(stream_key("cam"), Some(publish), None).await);
+            assert!(gate(stream_key("cam"), Some(playback), None).await);
+        });
+    }
+
+    #[cfg_attr(test, test)]
+    fn rtsp_gate_accepts_the_master_token() {
+        // Admin/back-compat path: the master token still plays, but it must
+        // never be the token embedded in a URL the server returns.
+        let gate = egress_gate("server-token");
+        gate_runtime().block_on(async {
+            assert!(gate(stream_key("cam"), Some("server-token".to_string()), None).await);
+        });
+    }
+
+    #[cfg_attr(test, test)]
+    fn playback_token_charset_is_userinfo_safe() {
+        for (agent, ttl, now) in [
+            ("cam", 0u64, now_unix_secs()),
+            ("cam", 3600, now_unix_secs()),
+            ("kid-pc", 60, 1),
+        ] {
+            let token = mint_playback_token("secret", agent, ttl, now);
+            assert!(
+                token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b':'),
+                "playback token must stay within [0-9a-f:] for RTSP userinfo: {token:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(test, test)]
+    fn playback_token_plays_its_own_agent_and_not_others() {
+        let gate = egress_gate("server-token");
+        let token = mint_playback_token("server-token", "cam", 0, now_unix_secs());
+        gate_runtime().block_on(async {
+            assert!(gate(stream_key("cam"), Some(token.clone()), None).await);
+            assert!(!gate(stream_key("other"), Some(token), None).await);
+        });
+    }
+
+    #[cfg_attr(test, test)]
+    fn playback_token_expiry_semantics() {
+        let gate = egress_gate("server-token");
+        // ttl = 0 mints a non-expiring token (u64::MAX expiry).
+        let never = mint_playback_token("server-token", "cam", 0, now_unix_secs());
+        // A token minted with an ancient clock is already expired.
+        let expired = mint_playback_token("server-token", "cam", 60, 1);
+        gate_runtime().block_on(async {
+            assert!(
+                gate(stream_key("cam"), Some(never), None).await,
+                "non-expiring token must play"
+            );
+            assert!(
+                !gate(stream_key("cam"), Some(expired), None).await,
+                "expired token must be rejected"
+            );
+        });
+    }
+
+    #[cfg_attr(test, test)]
+    fn media_info_rtsp_url_carries_a_non_master_token() {
+        let mut cfg = config();
+        cfg.public_rtsp_url = Some("rtsp://spy.example:8554".into());
+        let info = MediaInfo::new(&cfg, "master-secret", "cam", None, now_unix_secs());
+        assert!(
+            !info.rtsp_url.contains("master-secret"),
+            "master token leaked into rtsp_url: {}",
+            info.rtsp_url
+        );
+        let playback = rtsp_userinfo_token(&info.rtsp_url).expect("rtsp_url userinfo token");
+        assert_ne!(playback, "master-secret");
+        let auth = TokenAuthenticator::new("master-secret");
+        assert!(auth.verify(&playback_signing_key("cam"), &playback).is_ok());
+        assert!(auth
+            .verify(&playback_signing_key("other"), &playback)
+            .is_err());
+        // Not a publish credential for that agent.
+        assert!(auth.verify(&stream_key("cam"), &playback).is_err());
+    }
+
+    #[cfg_attr(test, test)]
+    fn playback_token_url_userinfo_round_trips_through_the_gate() {
+        let cfg = config();
+        let token = mint_playback_token("server-token", "cam", 0, now_unix_secs());
+        let url = rtsp_url(
+            cfg.public_rtsp_url.as_deref(),
+            &cfg.rtsp_bind,
+            None,
+            "cam",
+            &token,
+        );
+        // Round-trip the exact URL: extract the credential the way the vendored
+        // RTSP egress parses Basic auth (first `:` splits user/pass), then feed
+        // that token back through the gate.
+        let presented = rtsp_userinfo_token(&url).expect("userinfo token");
+        let gate = egress_gate("server-token");
+        gate_runtime().block_on(async {
+            assert!(gate(stream_key("cam"), Some(presented.clone()), None).await);
+            assert!(!gate(stream_key("other"), Some(presented), None).await);
+        });
+    }
+
+    #[cfg_attr(test, test)]
+    fn playback_token_ttl_validation_rejects_overflow() {
+        assert!(validate_playback_token_ttl(0).is_ok());
+        assert!(validate_playback_token_ttl(3600).is_ok());
+
+        let ok = config();
+        assert!(ok.validate().is_ok());
+
+        let mut bad = config();
+        bad.playback_token_ttl_secs = u64::MAX;
+        let err = bad.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("playback_token_ttl_secs"),
+            "error should name the key: {err:#}"
+        );
     }
 
     /// Real engine start/stop. Off by default so the normal suite binds no
@@ -1193,6 +1463,7 @@ rtmp_bind = "127.0.0.1:19350"
                 public_rtsp_url: None,
                 public_rtmp_url: None,
                 public_rtmps_url: None,
+                playback_token_ttl_secs: 0,
             };
             let token = CancellationToken::new();
             let plane =
@@ -1276,6 +1547,38 @@ rtmp_bind = "127.0.0.1:19350"
             (
                 "rtsp_gate_allows_the_right_pair",
                 rtsp_gate_allows_the_right_pair,
+            ),
+            (
+                "playback_tokens_and_publish_tokens_do_not_interchange",
+                playback_tokens_and_publish_tokens_do_not_interchange,
+            ),
+            (
+                "rtsp_gate_accepts_the_master_token",
+                rtsp_gate_accepts_the_master_token,
+            ),
+            (
+                "playback_token_charset_is_userinfo_safe",
+                playback_token_charset_is_userinfo_safe,
+            ),
+            (
+                "playback_token_plays_its_own_agent_and_not_others",
+                playback_token_plays_its_own_agent_and_not_others,
+            ),
+            (
+                "playback_token_expiry_semantics",
+                playback_token_expiry_semantics,
+            ),
+            (
+                "media_info_rtsp_url_carries_a_non_master_token",
+                media_info_rtsp_url_carries_a_non_master_token,
+            ),
+            (
+                "playback_token_url_userinfo_round_trips_through_the_gate",
+                playback_token_url_userinfo_round_trips_through_the_gate,
+            ),
+            (
+                "playback_token_ttl_validation_rejects_overflow",
+                playback_token_ttl_validation_rejects_overflow,
             ),
             (
                 "engine_starts_and_stops_when_enabled",

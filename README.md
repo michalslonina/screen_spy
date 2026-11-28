@@ -219,6 +219,7 @@ rtsp_bind = "0.0.0.0:8554"
 # public_rtsp_url = "rtsp://media.example.lan:8554"
 # public_rtmp_url = "rtmp://media.example.lan:1935"
 # public_rtmps_url = "rtmps://media.example.lan:1936"
+# playback_token_ttl_secs = 0  # RTSP playback token lifetime (0 = never expires)
 
 [tls]                      # off by default; plain HTTP/ws stays the default
 enabled = false
@@ -322,18 +323,28 @@ Playback:
   (H.264 + AAC). The token is in the path because media players cannot send an
   `Authorization` header; treat the URL as a secret.
 - RTSP: `rtsp://AGENT_ID:TOKEN@SERVER:8554/live/AGENT_ID` (H.264 + AAC when
-  the publisher sends audio). Playback requires the server token as HTTP Basic
-  auth — username is the agent id, password is the token — and
-  `?token=TOKEN` is the documented fallback for clients that cannot send Basic
-  auth (ffmpeg and Home Assistant send Basic automatically). The token is
-  enforced on DESCRIBE, SETUP, and PLAY; an unauthenticated DESCRIBE gets a 401
-  with the Basic challenge and no SDP. The vendored
-  arcly-stream fork carries the AAC track as RFC 3640 AAC-hbr over
-  TCP-interleaved or UDP transport; RTSP *ingest* still drops AAC.
+  the publisher sends audio). The URLs the server returns carry a signed,
+  agent-scoped playback token as the Basic-auth password (username is the agent
+  id) — not the server token — so a URL handed to a viewer cannot be replayed
+  against another agent. Playback tokens are signed under their own domain, so
+  one is not accepted as a publish credential: a viewer URL cannot be used to
+  push video into that agent's stream. `?token=TOKEN` remains the documented
+  fallback for
+  clients that cannot send Basic auth (ffmpeg and Home Assistant send Basic
+  automatically). The token is enforced on DESCRIBE, SETUP, and PLAY; an
+  unauthenticated DESCRIBE gets a 401 with the Basic challenge and no SDP. The
+  master server token still works as an admin/back-compat path. By default
+  (`[media].playback_token_ttl_secs = 0`) the signed token never expires, so a
+  Home Assistant Generic Camera URL copied once keeps working; a positive value
+  expires it that many seconds after minting (re-copy the URL), and revoking a
+  non-expiring token means rotating the server token. The vendored arcly-stream
+  fork carries the AAC track as RFC 3640 AAC-hbr over TCP-interleaved or UDP
+  transport; RTSP *ingest* still drops AAC.
 - `GET /api/agents/{id}/media` (auth) returns `hls_url`, `rtsp_url`,
   `snapshot_url`, explicit `audio: {hls: true, rtsp: true}` flags, and the
   agent's current `media_status` (active, fps, frames_sent, last_error; never a
-  URL).
+  URL). `hls_url` embeds the server token (media elements cannot send auth);
+  `rtsp_url` embeds the signed, agent-scoped playback token.
 
 An agent with ffmpeg on `PATH` can publish without a manual publisher. With
 `[media].enabled = true` on the server:
@@ -356,10 +367,12 @@ Starting the same settings twice is idempotent; changing them restarts ffmpeg.
 With `public_base_url` / `public_rtsp_url` set, URLs are absolute; otherwise
 the API returns a relative HLS path and derives the RTSP host from the request.
 Ports 1935/8554 and the HLS route serve live media — firewall them to the
-LAN/VPN. HLS and RTSP playback both require the server token: HLS embeds it in
-the path (browser media elements cannot send auth), and RTSP takes it as Basic
-auth userinfo (password, or the username alone) with `?token=` as a fallback,
-enforced on DESCRIBE, SETUP, and PLAY.
+LAN/VPN. HLS playback embeds the server token in the path (browser media
+elements cannot send auth); RTSP playback uses a signed, agent-scoped token as
+Basic-auth userinfo (password, or the username alone) with `?token=` as a
+fallback, enforced on DESCRIBE, SETUP, and PLAY. The master server token still
+plays as an admin/back-compat credential but is never embedded in a URL the
+server returns.
 
 ### Encrypted media: RTMPS ingest and RTSPS egress
 
@@ -384,8 +397,8 @@ in [docs/media-tls.md](docs/media-tls.md).
   Assistant's Generic Camera and ONVIF integrations (both ffmpeg-based) cannot
   play RTSPS; VLC and other RTSP players that speak RTSP-over-TLS can. The
   `rtsp_url` advertised by `GET /api/agents/{id}/media` and ONVIF
-  `GetStreamUri` stays plaintext `rtsp://` so those ffmpeg consumers keep
-  working.
+  `GetStreamUri` stays plaintext `rtsp://` (and carries the signed,
+  agent-scoped playback token) so those ffmpeg consumers keep working.
 
 ## Home Assistant
 

@@ -61,10 +61,11 @@ RTSPS is the same RTSP state machine over TLS:
 rtsps://AGENT_ID:TOKEN@SERVER:<rtsps_port>/live/AGENT_ID
 ```
 
-Authentication is identical to plaintext RTSP: the server token as HTTP Basic
-password (username is the agent id), with `?token=TOKEN` as the fallback. The
-token is checked on DESCRIBE, SETUP, and PLAY; an unauthenticated DESCRIBE is
-401 with the Basic challenge and no SDP.
+Authentication is identical to plaintext RTSP: a signed, agent-scoped playback
+token as HTTP Basic password (username is the agent id), with `?token=TOKEN`
+and the master server token (admin/back-compat) as fallbacks. The token is
+checked on DESCRIBE, SETUP, and PLAY; an unauthenticated DESCRIBE is 401 with
+the Basic challenge and no SDP.
 
 ### Clients
 
@@ -73,7 +74,8 @@ token is checked on DESCRIBE, SETUP, and PLAY; an unauthenticated DESCRIBE is
   integrations — both ffmpeg-based — cannot decode the RTSPS stream.
 - The `rtsp_url` field returned by `GET /api/agents/{id}/media` and ONVIF
   `GetStreamUri` therefore stays plaintext `rtsp://` even when `rtsps_bind` is
-  set, so ffmpeg consumers keep working.
+  set, so ffmpeg consumers keep working. It carries the signed, agent-scoped
+  playback token, never the master server token.
 - VLC and other RTSP-over-TLS players can open the `rtsps://` URL above.
 
 ## Validation

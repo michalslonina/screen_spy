@@ -554,6 +554,13 @@ else
   finish
 fi
 
+# The returned URL carries an agent-scoped signed token, never the master secret.
+if printf '%s' "$RTSP_URL" | grep -qF "$SECRET"; then
+  record get-stream-uri-no-secret FAIL "GetStreamUri returned the master secret"
+else
+  record get-stream-uri-no-secret PASS "GetStreamUri returned an agent-scoped token"
+fi
+
 # ──────────────────── RTSP DESCRIBE gate (no SDP) ───────────────────────────
 # The agent is still publishing here, so a DESCRIBE resolves to a live stream.
 # An unauthenticated and a wrong-token DESCRIBE must each return 401 with the

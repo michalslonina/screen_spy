@@ -630,7 +630,8 @@ fn video_encoder_configurations(state: &OnvifState) -> String {
 }
 
 /// Resolve a profile token and return a MediaUri carrying the media plane's
-/// RTSP URL (token embedded as Basic userinfo, matching `rtsp_url`).
+/// RTSP URL (a signed, agent-scoped playback token embedded as Basic userinfo,
+/// matching `rtsp_url`).
 fn stream_uri(
     state: &OnvifState,
     headers: &HeaderMap,
@@ -642,12 +643,18 @@ fn stream_uri(
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
+    let playback = screen_spy_media::mint_playback_token(
+        &state.hub.token,
+        &profile,
+        media.playback_token_ttl_secs,
+        screen_spy_common::now_ms() / 1000,
+    );
     let uri = screen_spy_media::rtsp_url(
         media.public_rtsp_url.as_deref(),
         &media.rtsp_bind,
         host,
         &profile,
-        &state.hub.token,
+        &playback,
     );
     Ok(media_uri_response("GetStreamUri", &uri))
 }

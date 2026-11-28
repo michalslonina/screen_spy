@@ -29,9 +29,11 @@ HLS_DIR="$TMP/hls"
 POS_MP4="$TMP/positive.mp4"
 ROUTE_PLAYLIST="$TMP/route-index.m3u8"
 PUB_LOG="$TMP/publisher.log"
+PUB_LOG_B="$TMP/publisher-b.log"
 
 SERVER_PID=""
 PUB_PID=""
+PUB_PID_B=""
 GATE_FAIL=0
 
 declare -a ORDER=()
@@ -83,6 +85,7 @@ abort_control() {
 cleanup() {
   set +e
   [ -n "$PUB_PID" ] && kill -TERM "$PUB_PID" 2>/dev/null
+  [ -n "$PUB_PID_B" ] && kill -TERM "$PUB_PID_B" 2>/dev/null
   if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
     kill -KILL "$SERVER_PID" 2>/dev/null
   fi
@@ -151,6 +154,24 @@ except Exception:
 print(" ".join("%s:%s" % (s.get("codec_type", ""), s.get("codec_name", ""))
                for s in d.get("streams", [])))
 '
+}
+
+json_field() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("parse-error"); sys.exit(0)
+for key in sys.argv[1].split("."):
+    d = d.get(key) if isinstance(d, dict) else None
+if isinstance(d, bool):
+    print("true" if d else "false")
+elif d is None:
+    print("null")
+else:
+    print(d)
+' "$2"
 }
 
 pick_port() {
@@ -236,6 +257,7 @@ while [ "$RTMP_PORT" = "$HTTP_PORT" ] || [ "$RTSP_PORT" = "$HTTP_PORT" ] \
 done
 
 AGENT="med-$$"
+AGENT_B="med-b-$$"
 SECRET="e2e-secret-$$"
 mkdir -p "$HLS_DIR"
 
@@ -281,6 +303,11 @@ capture "mint publish token" "$BIN" --config "$CFG" --mint-media-token "$AGENT"
 [ -n "$CAPTURE_OUT" ] || abort_control "server printed no publish token"
 TOKEN=$CAPTURE_OUT
 printf '=== publish token: %s\n' "$TOKEN" >>"$LOG"
+
+capture "mint publish token for agent B" "$BIN" --config "$CFG" --mint-media-token "$AGENT_B"
+[ -n "$CAPTURE_OUT" ] || abort_control "server printed no publish token for $AGENT_B"
+TOKEN_B=$CAPTURE_OUT
+printf '=== publish token B: %s\n' "$TOKEN_B" >>"$LOG"
 
 # ─────────────────────────── RTMP -> HLS (H.264+AAC) ────────────────────────
 
@@ -350,20 +377,38 @@ fi
 
 # ─────────────────────────────── RTSP egress ────────────────────────────────
 
-# Restart the publisher so both RTSP probes (TCP then UDP) are served by one
-# live stream; the first publisher was sized for the HLS probes.
+# Restart the publisher so the RTSP probes (returned URL, admin path, and the
+# cross-agent negative) are served by one live stream; the first publisher was
+# sized for the HLS probes. A second live stream backs the cross-agent
+# known-negative, where agent A's playback token must be rejected for B.
 kill "$PUB_PID" 2>/dev/null
 wait "$PUB_PID" 2>/dev/null
 ffmpeg -hide_banner -loglevel warning -re \
   -f lavfi -i "testsrc2=size=640x360:rate=30" \
   -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
-  -t 40 \
+  -t 60 \
   -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -pix_fmt yuv420p \
   -c:a aac -b:a 128k -ar 48000 -ac 2 \
   -f flv "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT?token=$TOKEN" \
   >>"$PUB_LOG" 2>&1 &
 PUB_PID=$!
+
+ffmpeg -hide_banner -loglevel warning -re \
+  -f lavfi -i "testsrc2=size=640x360:rate=30" \
+  -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
+  -t 60 \
+  -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -pix_fmt yuv420p \
+  -c:a aac -b:a 128k -ar 48000 -ac 2 \
+  -f flv "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT_B?token=$TOKEN_B" \
+  >>"$PUB_LOG_B" 2>&1 &
+PUB_PID_B=$!
 sleep 2
+
+# The cross-agent negative is only meaningful while agent B is live.
+B_LIVE=0
+if wait_hls "$HLS_DIR/live/$AGENT_B" 1 100; then
+  B_LIVE=1
+fi
 
 # Known-negative: unauthenticated and wrong-token RTSP probes must be rejected
 # by the egress gate. The stream is live here, so a nonzero ffprobe means the
@@ -440,17 +485,36 @@ check_rtsp_describe_denied() {
 check_rtsp_describe_denied unauthenticated "/live/$AGENT"
 check_rtsp_describe_denied wrong-token "/live/$AGENT?token=not-the-token"
 
+# Fetch the RTSP URL the server actually returns. It must carry a signed,
+# agent-scoped playback token and never the master secret.
+capture "media info (rtsp url)" curl -fsS \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/media?token=$SECRET"
+if [ $? -eq 0 ]; then
+  MEDIA_INFO=$CAPTURE_OUT
+  RTSP_URL_A=$(json_field "$MEDIA_INFO" rtsp_url)
+  if printf '%s' "$RTSP_URL_A" | grep -q '^rtsp://' \
+     && ! printf '%s' "$RTSP_URL_A" | grep -qF "$SECRET"; then
+    record media-rtsp-url-no-secret PASS "rtsp_url carries an agent-scoped token"
+  else
+    record media-rtsp-url-no-secret FAIL "rtsp_url=[$RTSP_URL_A]"
+  fi
+else
+  RTSP_URL_A=""
+  record media-rtsp-url-no-secret FAIL "GET /api/agents/$AGENT/media failed"
+fi
+
 # ffprobe the RTSP egress over one transport and require exactly one H.264 and
-# exactly one AAC stream (no weaker "at least one" check). The server token is
-# presented as HTTP Basic auth (username = agent id, password = token).
-check_rtsp() {
+# exactly one AAC stream (no weaker "at least one" check). The URL is passed in,
+# so the admin path (master token) and the returned signed-token URL are both
+# exercised by the same strength check.
+check_rtsp_url() {
   local label=$1
-  local transport=${2:-}
+  local url=$2
+  local transport=${3:-}
   local args=()
   [ -n "$transport" ] && args=(-rtsp_transport "$transport")
   capture "rtsp egress probe ($label)" timeout 12 \
-    ffprobe -v error "${args[@]}" \
-    -i "rtsp://$AGENT:$SECRET@127.0.0.1:$RTSP_PORT/live/$AGENT" \
+    ffprobe -v error "${args[@]}" -i "$url" \
     -show_entries stream=codec_type,codec_name -of json
   if [ $? -ne 0 ]; then
     record "rtsp-$label-video" FAIL "ffprobe could not read the RTSP stream"
@@ -468,8 +532,30 @@ check_rtsp() {
     || record "rtsp-$label-audio" FAIL "want one audio:aac, saw [$codecs]"
 }
 
-check_rtsp tcp tcp       # TCP-interleaved (-rtsp_transport tcp)
-check_rtsp udp ""        # UDP, ffprobe's default transport
+# Admin/back-compat path: the master token still plays over both transports.
+check_rtsp_url tcp "rtsp://$AGENT:$SECRET@127.0.0.1:$RTSP_PORT/live/$AGENT" tcp
+check_rtsp_url udp "rtsp://$AGENT:$SECRET@127.0.0.1:$RTSP_PORT/live/$AGENT" ""
+
+# The returned signed-token URL plays over both transports too.
+if [ -n "$RTSP_URL_A" ]; then
+  check_rtsp_url returned-tcp "$RTSP_URL_A" tcp
+  check_rtsp_url returned-udp "$RTSP_URL_A" ""
+else
+  record rtsp-returned-tcp-video FAIL "no returned URL"
+  record rtsp-returned-tcp-audio FAIL "no returned URL"
+  record rtsp-returned-udp-video FAIL "no returned URL"
+  record rtsp-returned-udp-audio FAIL "no returned URL"
+fi
+
+# Known-negative: agent A's playback token must not unlock agent B's stream.
+# Re-point the returned URL's path from /live/A to /live/B; the userinfo still
+# carries A's signed token, so the gate must reject it while B is live.
+if [ "$B_LIVE" -eq 1 ] && [ -n "$RTSP_URL_A" ]; then
+  RTSP_URL_AB=$(printf '%s' "$RTSP_URL_A" | sed "s#/live/$AGENT#/live/$AGENT_B#")
+  check_rtsp_denied cross-agent "$RTSP_URL_AB"
+else
+  record rtsp-cross-agent FAIL "agent B not live or no returned URL"
+fi
 
 # Media info endpoint advertises both HLS and RTSP audio capability.
 capture "media info" curl -fsS \
@@ -504,7 +590,7 @@ if [ -r "/proc/$SERVER_PID/stat" ]; then
   RSS_KB=$(awk '/^VmRSS:/ { print $2 }' "/proc/$SERVER_PID/status")
   CPU_PCT=$(awk -v a="$T0" -v b="$T1" -v t="$TICKS" \
     'BEGIN { printf "%.1f", (b - a) * 100 / t }')
-  record_info resources INFO "RSS ${RSS_KB:-?} kB, CPU ${CPU_PCT}% (1 s, one publisher)"
+  record_info resources INFO "RSS ${RSS_KB:-?} kB, CPU ${CPU_PCT}% (1 s, two publishers)"
 else
   record_info resources UNKNOWN "server exited before sampling"
 fi
@@ -532,13 +618,16 @@ SERVER_PID=""
 
 stop_pid "$PUB_PID"
 PUB_PID=""
+stop_pid "$PUB_PID_B"
+PUB_PID_B=""
 sleep 0.5
 ORPHANS=$(pgrep -af "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT" 2>/dev/null || true)
-if [ -z "$ORPHANS" ]; then
+ORPHANS_B=$(pgrep -af "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT_B" 2>/dev/null || true)
+if [ -z "$ORPHANS" ] && [ -z "$ORPHANS_B" ]; then
   record no-orphans PASS "no publisher ffmpeg left behind"
 else
-  printf 'orphans:\n%s\n' "$ORPHANS" >>"$LOG"
-  record no-orphans FAIL "$(printf '%s' "$ORPHANS" | head -n 1)"
+  printf 'orphans:\n%s\n%s\n' "$ORPHANS" "$ORPHANS_B" >>"$LOG"
+  record no-orphans FAIL "$(printf '%s\n%s' "$ORPHANS" "$ORPHANS_B" | head -n 1)"
 fi
 
 finish

@@ -162,6 +162,24 @@ print(" ".join("%s:%s" % (s.get("codec_type", ""), s.get("codec_name", ""))
 '
 }
 
+json_field() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("parse-error"); sys.exit(0)
+for key in sys.argv[1].split("."):
+    d = d.get(key) if isinstance(d, dict) else None
+if isinstance(d, bool):
+    print("true" if d else "false")
+elif d is None:
+    print("null")
+else:
+    print(d)
+' "$2"
+}
+
 pick_port() {
   python3 -c 'import socket
 s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
@@ -345,23 +363,54 @@ else
     || record hls-audio FAIL "want one audio:aac, saw [$CODECS]"
 fi
 
-# Plaintext RTSP egress still serves the RTMPS-published stream to ffmpeg.
-capture "rtsp egress probe" timeout 15 \
-  ffprobe -v error -rtsp_transport tcp \
-  -i "rtsp://$AGENT:$SECRET@127.0.0.1:$RTSP_PORT/live/$AGENT" \
-  -show_entries stream=codec_type,codec_name -of json
-if [ $? -ne 0 ]; then
-  record rtsp-video FAIL "ffprobe could not read the plaintext RTSP stream"
-  record rtsp-audio FAIL "ffprobe could not read the plaintext RTSP stream"
+# Fetch the RTSP URL the server actually returns; it must carry a signed,
+# agent-scoped token and never the master secret.
+capture "media info (rtsp url)" curl -fsS \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/media?token=$SECRET"
+if [ $? -eq 0 ]; then
+  RTSP_URL=$(json_field "$CAPTURE_OUT" rtsp_url)
+  if printf '%s' "$RTSP_URL" | grep -q '^rtsp://' \
+     && ! printf '%s' "$RTSP_URL" | grep -qF "$SECRET"; then
+    record media-rtsp-url-no-secret PASS "rtsp_url carries an agent-scoped token"
+  else
+    record media-rtsp-url-no-secret FAIL "rtsp_url=[$RTSP_URL]"
+  fi
 else
-  CODECS=$(codecs_of_json "$CAPTURE_OUT")
-  printf 'rtsp codecs: %s\n' "$CODECS" >>"$LOG"
-  [ "$(printf '%s\n' "$CODECS" | grep -o 'video:h264' | wc -l)" -eq 1 ] \
-    && record rtsp-video PASS "exactly one video:h264" \
-    || record rtsp-video FAIL "want one video:h264, saw [$CODECS]"
-  [ "$(printf '%s\n' "$CODECS" | grep -o 'audio:aac' | wc -l)" -eq 1 ] \
-    && record rtsp-audio PASS "exactly one audio:aac" \
-    || record rtsp-audio FAIL "want one audio:aac, saw [$CODECS]"
+  RTSP_URL=""
+  record media-rtsp-url-no-secret FAIL "GET /api/agents/$AGENT/media failed"
+fi
+
+# Plaintext RTSP egress still serves the RTMPS-published stream to ffmpeg.
+# The admin path (master token) and the returned signed-token URL are both
+# checked with the same exactly-one-H.264/exactly-one-AAC assertion.
+check_rtsp_codecs() {
+  local label=$1
+  local url=$2
+  capture "rtsp egress probe ($label)" timeout 15 \
+    ffprobe -v error -rtsp_transport tcp -i "$url" \
+    -show_entries stream=codec_type,codec_name -of json
+  if [ $? -ne 0 ]; then
+    record "$label-video" FAIL "ffprobe could not read the plaintext RTSP stream"
+    record "$label-audio" FAIL "ffprobe could not read the plaintext RTSP stream"
+    return
+  fi
+  local codecs
+  codecs=$(codecs_of_json "$CAPTURE_OUT")
+  printf 'rtsp %s codecs: %s\n' "$label" "$codecs" >>"$LOG"
+  [ "$(printf '%s\n' "$codecs" | grep -o 'video:h264' | wc -l)" -eq 1 ] \
+    && record "$label-video" PASS "exactly one video:h264" \
+    || record "$label-video" FAIL "want one video:h264, saw [$codecs]"
+  [ "$(printf '%s\n' "$codecs" | grep -o 'audio:aac' | wc -l)" -eq 1 ] \
+    && record "$label-audio" PASS "exactly one audio:aac" \
+    || record "$label-audio" FAIL "want one audio:aac, saw [$codecs]"
+}
+
+check_rtsp_codecs rtsp "rtsp://$AGENT:$SECRET@127.0.0.1:$RTSP_PORT/live/$AGENT"
+if [ -n "$RTSP_URL" ]; then
+  check_rtsp_codecs rtsp-returned "$RTSP_URL"
+else
+  record rtsp-returned-video FAIL "no returned URL"
+  record rtsp-returned-audio FAIL "no returned URL"
 fi
 
 # ──────────────────── RTSP DESCRIBE gate (no SDP) ───────────────────────────

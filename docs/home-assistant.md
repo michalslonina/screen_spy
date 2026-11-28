@@ -239,28 +239,33 @@ fed by the media plane.
 Live output is idle until Start Media is pressed; the camera errors until then.
 The stream key is `live/<agent_id>`.
 
-RTSP (H.264 + AAC when the agent's publisher sends audio). RTSP playback
-requires the server token as HTTP Basic auth — checked on DESCRIBE, SETUP, and
-PLAY (an unauthenticated DESCRIBE is 401 with no SDP); Home Assistant's Generic
-Camera sends it from its username/password fields automatically:
+RTSP (H.264 + AAC when the agent's publisher sends audio). Playback is checked
+on DESCRIBE, SETUP, and PLAY (an unauthenticated DESCRIBE is 401 with no SDP).
+The server returns a signed, agent-scoped RTSP URL — copy it from
+`GET /api/agents/{id}/media` (`rtsp_url`) or ONVIF `GetStreamUri` into the
+Generic Camera stream source. By default
+(`[media].playback_token_ttl_secs = 0`) that signed token never expires, so the
+config keeps working until the server token is rotated; a positive TTL expires
+it and you must re-copy the URL. The master server token still works as an
+admin/back-compat Basic-auth password (username = agent id):
 
 | Field | Value |
 |---|---|
-| Stream source | `rtsp://<server>:8554/live/<agent_id>` |
-| Username | `<agent_id>` |
-| Password | `<server-token>` |
+| Stream source | the `rtsp_url` from `GET /api/agents/{id}/media` (or `rtsp://<server>:8554/live/<agent_id>`) |
+| Username | `<agent_id>` (ignored when the stream source already carries `user:pass@`) |
+| Password | `<server-token>` only for the admin/back-compat path; prefer the signed URL |
 | Still image URL | `http://<server>:8787/api/agents/<agent_id>/snapshot?token=<server-token>` |
 
 HLS (H.264 + AAC), with the server token in the path:
 
 `http://<server>:8787/media/hls/<agent_id>/<server-token>/index.m3u8`
 
-Both the HLS and RTSP URLs are authenticated: anyone holding the server token
-can read the stream until the token is rotated. A player that cannot send Basic
-auth can use the RTSP query fallback instead:
-`rtsp://<server>:8554/live/<agent_id>?token=<server-token>`. Prefer RTSP on the
-trusted LAN. Audio is available over HLS and RTSP (AAC), and in the screen-spy
-web UI.
+HLS embeds the server token; RTSP URLs returned by the server embed the signed,
+agent-scoped token instead, so a viewer with one agent's URL cannot read
+another agent. A player that cannot send Basic auth can use the RTSP query
+fallback instead: `rtsp://<server>:8554/live/<agent_id>?token=<server-token>`.
+Prefer RTSP on the trusted LAN. Audio is available over HLS and RTSP (AAC), and
+in the screen-spy web UI.
 
 ### TLS
 

@@ -197,8 +197,16 @@ async fn onvif_basic_auth_returns_profiles_and_stream_uri_async() {
     let text = body_text(&body);
     assert!(text.contains("<trt:GetStreamUriResponse>"), "{text}");
     assert!(
-        text.contains("rtsp://cam:secret@127.0.0.1:8554/live/cam"),
+        text.contains("<tt:Uri>rtsp://cam:"),
         "unexpected stream URI: {text}"
+    );
+    assert!(
+        text.contains("@127.0.0.1:8554/live/cam"),
+        "unexpected stream URI: {text}"
+    );
+    assert!(
+        !text.contains("rtsp://cam:secret@"),
+        "master token leaked into GetStreamUri: {text}"
     );
 }
 
