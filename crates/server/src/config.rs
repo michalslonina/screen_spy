@@ -10,6 +10,7 @@ pub const DEFAULT_MQTT_PORT: u16 = 1883;
 pub const DEFAULT_MQTT_CLIENT_ID: &str = "screen-spy-server";
 pub const DEFAULT_DISCOVERY_PREFIX: &str = "homeassistant";
 pub const DEFAULT_BASE_TOPIC: &str = "screen-spy";
+pub const DEFAULT_ONVIF_BIND: &str = "0.0.0.0:8080";
 
 /// Home Assistant MQTT bridge settings. Disabled by default; the server runs
 /// normally when the broker is unreachable.
@@ -76,6 +77,61 @@ pub enum ClientAuth {
     None,
     Optional,
     Required,
+}
+
+/// `[onvif]`: a discoverable ONVIF Profile S device. Disabled by default. When
+/// enabled the server answers WS-Discovery probes on UDP 3702 and serves the
+/// Device + Media SOAP services on `bind`. One ONVIF device maps to the whole
+/// server; each connected agent is one profile.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OnvifConfig {
+    pub enabled: bool,
+    pub bind: String,
+    /// Public origin advertised as the ONVIF XAddr via WS-Discovery, e.g.
+    /// `http://screen-spy.lan:8080`. When absent the bind address is used;
+    /// required when `bind` is a wildcard (see [`OnvifConfig::validate`]).
+    pub public_base_url: Option<String>,
+}
+
+impl Default for OnvifConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: DEFAULT_ONVIF_BIND.to_string(),
+            public_base_url: None,
+        }
+    }
+}
+
+impl OnvifConfig {
+    /// Structural validation. A wildcard bind with no `public_base_url` would
+    /// advertise an unreachable 127.0.0.1 XAddr, so it is rejected here.
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled || self.public_base_url.is_some() {
+            return Ok(());
+        }
+        if let Ok(addr) = self.bind.parse::<std::net::SocketAddr>() {
+            if addr.ip().is_unspecified() {
+                bail!(
+                    "onvif.enabled = true with a wildcard bind ({}) requires \
+                     onvif.public_base_url so probe replies advertise a reachable address",
+                    self.bind
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Commented `[onvif]` example for `server.toml`. Disabled by default.
+    pub fn example_toml() -> &'static str {
+        r#"
+# [onvif]                   # discoverable ONVIF Profile S device; off by default
+# enabled = false
+# bind = "0.0.0.0:8080"
+# public_base_url = "http://screen-spy.example.lan:8080"
+"#
+    }
 }
 
 /// Minimum negotiated TLS version.
@@ -211,6 +267,69 @@ snapshot_interval_secs = 30
     }
 
     #[cfg_attr(test, test)]
+    fn onvif_defaults_are_disabled_and_local() {
+        let cfg = OnvifConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.bind, DEFAULT_ONVIF_BIND);
+        assert!(cfg.public_base_url.is_none());
+        assert!(OnvifConfig::example_toml().contains("# [onvif]"));
+    }
+
+    #[cfg_attr(test, test)]
+    fn onvif_config_parses_partial_table() {
+        let cfg: OnvifConfig = toml::from_str(
+            r#"
+enabled = true
+bind = "127.0.0.1:18080"
+public_base_url = "http://spy.lan:8080"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.bind, "127.0.0.1:18080");
+        assert_eq!(cfg.public_base_url.as_deref(), Some("http://spy.lan:8080"));
+    }
+
+    #[cfg_attr(test, test)]
+    fn onvif_wildcard_bind_requires_public_base_url() {
+        let wildcard = OnvifConfig {
+            enabled: true,
+            bind: "0.0.0.0:8080".to_string(),
+            public_base_url: None,
+        };
+        let err = wildcard.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("onvif.public_base_url"),
+            "error should name the missing key: {err:#}"
+        );
+
+        // A wildcard bind with a public origin, and an explicit bind without
+        // one, are both fine.
+        assert!(OnvifConfig {
+            enabled: true,
+            bind: "0.0.0.0:8080".to_string(),
+            public_base_url: Some("http://spy.lan:8080".to_string()),
+        }
+        .validate()
+        .is_ok());
+        assert!(OnvifConfig {
+            enabled: true,
+            bind: "127.0.0.1:8080".to_string(),
+            public_base_url: None,
+        }
+        .validate()
+        .is_ok());
+        // Disabled devices are not validated.
+        assert!(OnvifConfig {
+            enabled: false,
+            bind: "0.0.0.0:8080".to_string(),
+            public_base_url: None,
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[cfg_attr(test, test)]
     fn tls_config_parses_and_versions_roundtrip() {
         let cfg: TlsConfig = toml::from_str(
             r#"
@@ -253,6 +372,18 @@ min_version = "1.3"
             (
                 "tls_config_parses_and_versions_roundtrip",
                 tls_config_parses_and_versions_roundtrip,
+            ),
+            (
+                "onvif_defaults_are_disabled_and_local",
+                onvif_defaults_are_disabled_and_local,
+            ),
+            (
+                "onvif_config_parses_partial_table",
+                onvif_config_parses_partial_table,
+            ),
+            (
+                "onvif_wildcard_bind_requires_public_base_url",
+                onvif_wildcard_bind_requires_public_base_url,
             ),
         ]
     }

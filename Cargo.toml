@@ -48,6 +48,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 futures-util = "0.3"
 chrono = { version = "0.4", features = ["clock"] }
 base64 = "0.22"
+sha1 = "0.10"
 
 [profile.release]
 lto = "thin"

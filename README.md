@@ -223,6 +223,11 @@ enabled = false
 # client_ca = "/etc/screen-spy/ca.crt"    # enables client-cert verification
 # client_auth = "required"                # none | optional | required
 # min_version = "1.2"                     # 1.2 | 1.3
+
+[onvif]                    # off by default; see docs/onvif.md
+enabled = false
+bind = "0.0.0.0:8080"
+# public_base_url = "http://screen-spy.lan:8080"  # required for a wildcard bind
 ```
 
 Token resolution: `--token` > `SCREEN_SPY_TOKEN` > config file. The server
@@ -352,6 +357,11 @@ still-image camera. Enable `[mqtt]` on the server; no agent-side MQTT is
 needed. Full setup, entity names, payloads, and security notes are in
 [docs/home-assistant.md](docs/home-assistant.md).
 
+Alternatively, enable `[onvif]` (and `[media]`) to present the server as a
+discoverable ONVIF Profile S camera; Home Assistant's ONVIF integration and
+ONVIF NVRs then find it and play the RTSP stream. Each connected agent is one
+profile. Details and credentials are in [docs/onvif.md](docs/onvif.md).
+
 ## Storage
 
 - Segments: `~/.local/share/screen-spy/segments/*.webm`, indexed in SQLite.
@@ -403,6 +413,11 @@ CA rejection, runs the server with `client_auth = "required"`, exercises CLI
 HTTPS health/agents/snapshot/media, a wss agent, HLS over HTTPS with mTLS, and
 plaintext H.264 + AAC RTSP, then repeats HLS with `client_auth = "none"` and a
 CA-only client, checking SIGTERM and orphan cleanup throughout.
+`scripts/onvif-e2e.sh` is the ONVIF gate: it starts the server with `[onvif]`
+and `[media]` enabled, answers a python3 WS-Discovery probe, and proves
+unauthenticated SOAP requests are rejected while authenticated `GetProfiles` /
+`GetStreamUri` (HTTP Basic and WS-Security UsernameToken) return a stream whose
+RTSP URL ffprobe reads as exactly one H.264 and one AAC.
 
 ## Verification
 
@@ -436,7 +451,13 @@ CA-only client, checking SIGTERM and orphan cleanup throughout.
 - HLS segment numbering restarts at `seg0.ts` after a publisher reconnect;
   players should reload the playlist rather than assume a monotonic sequence.
 - The Home Assistant MQTT camera is still-image only; HLS/RTSP live cameras are
-  not exposed through MQTT. The browser live view is WebSocket JPEG/PCM.
+  not exposed through MQTT. The browser live view is WebSocket JPEG/PCM. The
+  `[onvif]` device exposes live RTSP to ONVIF clients but no ONVIF events
+  (motion, tamper), PTZ, analytics, or recording search.
+- The ONVIF device uses WS-Discovery UDP 3702 (fixed by the protocol) and its
+  own SOAP HTTP port; both must be reachable from the client, and
+  `public_base_url` should be set on a multi-homed host so probe replies
+  advertise a reachable XAddr.
 - RTSP stays plaintext when the control plane uses TLS, and `client_auth =
   "required"` blocks HLS/Home Assistant clients that lack a client certificate.
   Use `optional` or terminate TLS for those consumers.

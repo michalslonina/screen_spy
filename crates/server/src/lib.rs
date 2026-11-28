@@ -7,10 +7,13 @@ pub mod integration_tests;
 #[cfg(feature = "test-support")]
 pub mod media_tests;
 pub mod mqtt;
+pub mod onvif;
+#[cfg(feature = "test-support")]
+pub mod onvif_tests;
 pub mod routes;
 pub mod tls;
 
-pub use config::{ClientAuth, MqttConfig, TlsConfig, TlsVersion};
+pub use config::{ClientAuth, MqttConfig, OnvifConfig, TlsConfig, TlsVersion};
 pub use hub::Hub;
 pub use routes::build_router;
 pub use screen_spy_media::{MediaConfig, MediaInfo, MediaPlane};
@@ -25,5 +28,7 @@ pub fn test_cases() -> Vec<(&'static str, fn())> {
     cases.extend(tls::test_support::cases());
     cases.extend(integration_tests::cases());
     cases.extend(media_tests::cases());
+    cases.extend(onvif::tests::cases());
+    cases.extend(onvif_tests::cases());
     cases
 }

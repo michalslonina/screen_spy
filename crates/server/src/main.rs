@@ -8,8 +8,8 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use screen_spy_server::{
-    build_router, build_server_config, mqtt, ClientAuth, Hub, MediaConfig, MediaPlane, MqttConfig,
-    TlsConfig,
+    build_router, build_server_config, mqtt, onvif, ClientAuth, Hub, MediaConfig, MediaPlane,
+    MqttConfig, OnvifConfig, TlsConfig,
 };
 
 const DEFAULT_BIND: &str = "0.0.0.0:8787";
@@ -47,6 +47,7 @@ struct FileConfig {
     mqtt: MqttConfig,
     media: MediaConfig,
     tls: TlsConfig,
+    onvif: OnvifConfig,
 }
 
 fn default_config_path() -> PathBuf {
@@ -84,7 +85,7 @@ fn real_main() -> Result<()> {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(screen_spy_common::new_token);
         let contents = format!(
-            "# screen-spy control server\nbind = \"{}\"\ntoken = \"{}\"\n{}{}{}\n\
+            "# screen-spy control server\nbind = \"{}\"\ntoken = \"{}\"\n{}{}{}{}\n\
              #\n\
              # HTTPS/mTLS is opt-in. Generate a private CA and certificates:\n\
              #   screen-spy pki init-ca --name ca\n\
@@ -95,7 +96,8 @@ fn real_main() -> Result<()> {
             token,
             MqttConfig::example_toml(),
             MediaConfig::example_toml(),
-            TlsConfig::example_toml()
+            TlsConfig::example_toml(),
+            OnvifConfig::example_toml()
         );
         screen_spy_common::write_private_file(&config_path, &contents)?;
         println!("wrote {}", config_path.display());
@@ -142,7 +144,9 @@ fn real_main() -> Result<()> {
     let mqtt = file_cfg.mqtt.clone();
     let media = file_cfg.media.clone();
     let tls = file_cfg.tls.clone();
+    let onvif = file_cfg.onvif.clone();
     tls.validate()?;
+    onvif.validate()?;
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -155,7 +159,7 @@ fn real_main() -> Result<()> {
         .enable_all()
         .build()
         .context("building tokio runtime")?;
-    runtime.block_on(serve(bind, token, config_path, mqtt, media, tls))
+    runtime.block_on(serve(bind, token, config_path, mqtt, media, tls, onvif))
 }
 
 async fn serve(
@@ -165,6 +169,7 @@ async fn serve(
     mqtt_config: MqttConfig,
     media_config: MediaConfig,
     tls_config: TlsConfig,
+    onvif_config: OnvifConfig,
 ) -> Result<()> {
     let hub = std::sync::Arc::new(Hub::new(token.clone()));
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -204,6 +209,15 @@ async fn serve(
             mqtt_config.clone(),
             cancel.clone(),
         ))
+    } else {
+        None
+    };
+    let onvif_task = if onvif_config.enabled {
+        Some(
+            onvif::start(hub.clone(), onvif_config.clone(), cancel.clone())
+                .await
+                .context("starting ONVIF device")?,
+        )
     } else {
         None
     };
@@ -292,6 +306,14 @@ async fn serve(
             .is_err()
         {
             warn!("mqtt bridge did not stop promptly");
+        }
+    }
+    if let Some(task) = onvif_task {
+        if tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .is_err()
+        {
+            warn!("onvif device did not stop promptly");
         }
     }
     if let Some(plane) = media {
