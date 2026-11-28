@@ -1,6 +1,7 @@
 /target
 /prototype/*/target
 /packaging/stage/
+/dist-*/
 __pycache__/
 *.pyc
 *.log
