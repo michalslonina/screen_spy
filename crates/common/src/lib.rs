@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
+use subtle::ConstantTimeEq;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -22,6 +23,21 @@ pub fn new_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time comparison of a presented token against the expected token.
+///
+/// Returns `false` (without comparing) when the token is absent, the expected
+/// token is empty, or the lengths differ — matching the control server's
+/// bearer-token check so both sides share one helper.
+pub fn token_matches(expected: &str, provided: Option<&str>) -> bool {
+    let Some(provided) = provided else {
+        return false;
+    };
+    if expected.is_empty() || expected.len() != provided.len() {
+        return false;
+    }
+    expected.as_bytes().ct_eq(provided.as_bytes()).into()
 }
 
 /// Per-user config directory for both binaries.

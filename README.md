@@ -307,10 +307,13 @@ Playback:
 - HLS: `https://SERVER:8787/media/hls/AGENT_ID/PUBLISH_TOKEN/index.m3u8`
   (H.264 + AAC). The token is in the path because media players cannot send an
   `Authorization` header; treat the URL as a secret.
-- RTSP: `rtsp://SERVER:8554/live/AGENT_ID` (H.264 + AAC when the publisher
-  sends audio). The vendored arcly-stream fork carries the AAC track as
-  RFC 3640 AAC-hbr over TCP-interleaved or UDP transport; RTSP *ingest* still
-  drops AAC.
+- RTSP: `rtsp://AGENT_ID:TOKEN@SERVER:8554/live/AGENT_ID` (H.264 + AAC when
+  the publisher sends audio). Playback requires the server token as HTTP Basic
+  auth — username is the agent id, password is the token — and
+  `?token=TOKEN` is the documented fallback for clients that cannot send Basic
+  auth (ffmpeg and Home Assistant send Basic automatically). The vendored
+  arcly-stream fork carries the AAC track as RFC 3640 AAC-hbr over
+  TCP-interleaved or UDP transport; RTSP *ingest* still drops AAC.
 - `GET /api/agents/{id}/media` (auth) returns `hls_url`, `rtsp_url`,
   `snapshot_url`, explicit `audio: {hls: true, rtsp: true}` flags, and the
   agent's current `media_status` (active, fps, frames_sent, last_error; never a
@@ -337,7 +340,9 @@ Starting the same settings twice is idempotent; changing them restarts ffmpeg.
 With `public_base_url` / `public_rtsp_url` set, URLs are absolute; otherwise
 the API returns a relative HLS path and derives the RTSP host from the request.
 Ports 1935/8554 and the HLS route serve live media — firewall them to the
-LAN/VPN. RTSP playback is not token-gated unless an arcly `EgressGate` is wired.
+LAN/VPN. HLS and RTSP playback both require the server token: HLS embeds it in
+the path (browser media elements cannot send auth), and RTSP takes it as Basic
+auth userinfo (password, or the username alone) with `?token=` as a fallback.
 
 ## Home Assistant
 

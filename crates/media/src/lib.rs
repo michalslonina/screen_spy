@@ -10,9 +10,10 @@
 //!
 //! **Known arcly limits (0.8.3):** RTSP ANNOUNCE ingest is still video-only.
 //! RTSP egress carries H.264 + AAC through the vendored fork
-//! (`vendor/arcly-stream`). RTSP playback is unauthenticated unless an
-//! `EgressGate` is wired; phase 9a does not wire one. HLS output is H.264 +
-//! AAC when the publisher sends AAC over RTMP.
+//! (`vendor/arcly-stream`). RTSP playback is gated by an `EgressGate` that
+//! requires either the server shared token (constant-time, matching the HLS
+//! URL) or a signed per-agent token minted with [`mint_publish_token`]. HLS
+//! output is H.264 + AAC when the publisher sends AAC over RTMP.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use arcly_stream::auth::EgressGate;
 use arcly_stream::inbound::IngestContext;
 use arcly_stream::packager::{HlsSegmenter, MpegTsMuxer};
 use arcly_stream::protocol::rtmp::RtmpHandler;
@@ -179,13 +181,18 @@ impl MediaPlane {
             }));
         }
 
-        // RTSP egress plus ANNOUNCE ingest, under the same token.
+        // RTSP egress plus ANNOUNCE ingest, under the same token. Playback is
+        // gated with the server shared token; when the token is empty the gate
+        // is omitted, matching the publish authenticator's permit-all default.
         {
-            let rtsp = RtspServer::new(
+            let mut rtsp = RtspServer::new(
                 engine.clone(),
                 IngestContext::new(engine.clone()),
                 rtsp_bind,
             );
+            if !publish_secret.is_empty() {
+                rtsp = rtsp.with_gate(egress_gate(publish_secret));
+            }
             let token = shutdown.clone();
             let failed = failed.clone();
             tasks.push(tokio::spawn(async move {
@@ -393,6 +400,38 @@ pub fn mint_publish_token(secret: &str, agent_id: &str, expires_at: u64) -> Stri
     TokenAuthenticator::new(secret).sign(&stream_key(agent_id), expires_at)
 }
 
+/// Build the RTSP egress gate.
+///
+/// Playback is allowed only when the requested stream is under [`APP_NAME`]
+/// with a valid agent id AND the presented credential is one of:
+///
+/// 1. the server's shared token (constant-time, matching the HLS URL), or
+/// 2. a signed token minted with [`mint_publish_token`] for exactly that
+///    stream key.
+///
+/// The raw shared token is the master credential (HLS already embeds it); the
+/// signed token path is the scoped form that cannot unlock a different agent.
+pub fn egress_gate(server_token: &str) -> EgressGate {
+    let secret = server_token.to_string();
+    Arc::new(move |key, presented, _peer| {
+        let secret = secret.clone();
+        Box::pin(async move {
+            if key.app.as_str() != APP_NAME || !valid_media_agent_id(key.stream_id.as_str()) {
+                return false;
+            }
+            let Some(presented) = presented else {
+                return false;
+            };
+            if screen_spy_common::token_matches(&secret, Some(&presented)) {
+                return true;
+            }
+            TokenAuthenticator::new(secret.as_str())
+                .verify(&key, &presented)
+                .is_ok()
+        })
+    })
+}
+
 /// Relative HLS route path the control server mounts.
 pub fn hls_route(agent_id: &str, token: &str, file: &str) -> String {
     format!("{HLS_ROUTE_PREFIX}/{agent_id}/{token}/{file}")
@@ -429,19 +468,27 @@ pub fn host_only(authority: &str) -> &str {
 ///
 /// Uses `public_rtsp_url` when configured; otherwise derives one from
 /// `rtsp_bind`. An unspecified bind host (`0.0.0.0`/`[::]`) falls back to the
-/// request host, then `127.0.0.1`.
+/// request host, then `127.0.0.1`. The server token is embedded as Basic-auth
+/// userinfo (`agent_id:token`) so the URL is directly usable by ffmpeg and
+/// Home Assistant; clients that cannot send Basic auth may instead append
+/// `?token=<token>` (the documented fallback).
 pub fn rtsp_url(
     public_rtsp_url: Option<&str>,
     rtsp_bind: &str,
     fallback_host: Option<&str>,
     agent_id: &str,
+    token: &str,
 ) -> String {
     let path = format!("/{APP_NAME}/{agent_id}");
+    let userinfo = format!("{agent_id}:{token}");
     if let Some(base) = public_rtsp_url
         .map(str::trim)
         .filter(|base| !base.is_empty())
     {
-        return join_url(base, &path);
+        return format!(
+            "{}{path}",
+            with_userinfo(base.trim_end_matches('/'), &userinfo)
+        );
     }
     let (host, port) = match rtsp_bind.parse::<SocketAddr>() {
         Ok(addr) if addr.ip().is_unspecified() => {
@@ -459,7 +506,25 @@ pub fn rtsp_url(
     } else {
         host
     };
-    format!("rtsp://{host}:{port}{path}")
+    format!("rtsp://{userinfo}@{host}:{port}{path}")
+}
+
+/// Insert `userinfo@` after the scheme of a `rtsp://host[:port]` base URL,
+/// replacing any credential it already carries.
+fn with_userinfo(base: &str, userinfo: &str) -> String {
+    match base.split_once("://") {
+        Some((scheme, rest)) => {
+            // Drop an existing `user:pass@` so a configured public URL that
+            // already has credentials does not become `a:b@c:d@host`.
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            let (authority, path) = rest.split_at(authority_end);
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            format!("{scheme}://{userinfo}@{host}{path}")
+        }
+        None => base.to_string(),
+    }
 }
 
 /// Lifetime of a server-minted RTMP publish token.
@@ -584,6 +649,7 @@ impl MediaInfo {
                 &config.rtsp_bind,
                 fallback_host,
                 agent_id,
+                token,
             ),
             snapshot_url,
             // HLS and RTSP both carry AAC from an RTMP publisher. RTSP ingest
@@ -718,21 +784,38 @@ rtmp_bind = "127.0.0.1:19350"
     #[cfg_attr(test, test)]
     fn rtsp_urls_use_public_origin_or_the_configured_bind() {
         assert_eq!(
-            rtsp_url(Some("rtsp://spy.example:8554"), "0.0.0.0:8554", None, "cam"),
-            "rtsp://spy.example:8554/live/cam"
+            rtsp_url(
+                Some("rtsp://spy.example:8554"),
+                "0.0.0.0:8554",
+                None,
+                "cam",
+                "tok"
+            ),
+            "rtsp://cam:tok@spy.example:8554/live/cam"
         );
         assert_eq!(
-            rtsp_url(None, "192.168.0.10:8554", None, "cam"),
-            "rtsp://192.168.0.10:8554/live/cam"
+            rtsp_url(None, "192.168.0.10:8554", None, "cam", "tok"),
+            "rtsp://cam:tok@192.168.0.10:8554/live/cam"
         );
         // An unspecified bind host uses the request host when available.
         assert_eq!(
-            rtsp_url(None, "0.0.0.0:8554", Some("spy.lan:8787"), "cam"),
-            "rtsp://spy.lan:8554/live/cam"
+            rtsp_url(None, "0.0.0.0:8554", Some("spy.lan:8787"), "cam", "tok"),
+            "rtsp://cam:tok@spy.lan:8554/live/cam"
         );
         assert_eq!(
-            rtsp_url(None, "0.0.0.0:8554", None, "cam"),
-            "rtsp://127.0.0.1:8554/live/cam"
+            rtsp_url(None, "0.0.0.0:8554", None, "cam", "tok"),
+            "rtsp://cam:tok@127.0.0.1:8554/live/cam"
+        );
+        // A public URL that already carries credentials keeps one userinfo.
+        assert_eq!(
+            rtsp_url(
+                Some("rtsp://old:pw@spy.example:8554"),
+                "0.0.0.0:8554",
+                None,
+                "cam",
+                "tok"
+            ),
+            "rtsp://cam:tok@spy.example:8554/live/cam"
         );
     }
 
@@ -761,7 +844,7 @@ rtmp_bind = "127.0.0.1:19350"
             info.hls_url,
             "https://spy.example/media/hls/cam/tok/index.m3u8"
         );
-        assert_eq!(info.rtsp_url, "rtsp://spy.example:8554/live/cam");
+        assert_eq!(info.rtsp_url, "rtsp://cam:tok@spy.example:8554/live/cam");
         assert_eq!(
             info.snapshot_url,
             "https://spy.example/api/agents/cam/snapshot"
@@ -784,7 +867,7 @@ rtmp_bind = "127.0.0.1:19350"
         let info = MediaInfo::new(&config(), "tok", "cam", Some("spy.lan:8787"));
         assert_eq!(info.hls_url, "/media/hls/cam/tok/index.m3u8");
         assert_eq!(info.snapshot_url, "/api/agents/cam/snapshot");
-        assert_eq!(info.rtsp_url, "rtsp://127.0.0.1:8554/live/cam");
+        assert_eq!(info.rtsp_url, "rtsp://cam:tok@127.0.0.1:8554/live/cam");
     }
 
     #[cfg_attr(test, test)]
@@ -870,6 +953,51 @@ rtmp_bind = "127.0.0.1:19350"
             redact_publish_url("rtmp://spy.lan:1935/live/cam"),
             "rtmp://spy.lan:1935/live/cam"
         );
+    }
+
+    fn gate_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    }
+
+    #[cfg_attr(test, test)]
+    fn rtsp_gate_denies_without_a_token() {
+        let gate = egress_gate("server-token");
+        gate_runtime().block_on(async {
+            assert!(!gate(stream_key("cam"), None, None).await);
+            // An empty string is also no token.
+            assert!(!gate(stream_key("cam"), Some(String::new()), None).await);
+        });
+    }
+
+    #[cfg_attr(test, test)]
+    fn rtsp_gate_denies_a_token_for_another_agent() {
+        let gate = egress_gate("server-token");
+        let other = mint_publish_token("server-token", "other", 9_999_999_999);
+        gate_runtime().block_on(async {
+            assert!(!gate(stream_key("cam"), Some(other), None).await);
+            // A token minted for the right agent but the wrong app is denied.
+            let right_agent = mint_publish_token("server-token", "cam", 9_999_999_999);
+            let wrong_app = StreamKey::new("elsewhere", "cam");
+            assert!(!gate(wrong_app, Some(right_agent), None).await);
+            // An invalid agent id is denied even with the raw shared token.
+            let bad_key = StreamKey::new(APP_NAME, ".hidden");
+            assert!(!gate(bad_key, Some("server-token".to_string()), None).await);
+        });
+    }
+
+    #[cfg_attr(test, test)]
+    fn rtsp_gate_allows_the_right_pair() {
+        let gate = egress_gate("server-token");
+        let signed = mint_publish_token("server-token", "cam", 9_999_999_999);
+        gate_runtime().block_on(async {
+            // The raw server shared token (the HLS-consistent master credential).
+            assert!(gate(stream_key("cam"), Some("server-token".to_string()), None).await);
+            // A signed token minted for exactly this stream.
+            assert!(gate(stream_key("cam"), Some(signed), None).await);
+        });
     }
 
     /// Real engine start/stop. Off by default so the normal suite binds no
@@ -962,6 +1090,18 @@ rtmp_bind = "127.0.0.1:19350"
             (
                 "publish_urls_are_redacted_for_logs",
                 publish_urls_are_redacted_for_logs,
+            ),
+            (
+                "rtsp_gate_denies_without_a_token",
+                rtsp_gate_denies_without_a_token,
+            ),
+            (
+                "rtsp_gate_denies_a_token_for_another_agent",
+                rtsp_gate_denies_a_token_for_another_agent,
+            ),
+            (
+                "rtsp_gate_allows_the_right_pair",
+                rtsp_gate_allows_the_right_pair,
             ),
             (
                 "engine_starts_and_stops_when_enabled",

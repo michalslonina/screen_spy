@@ -563,9 +563,27 @@ else
     || record hls-audio FAIL "want one audio:aac, saw [$CODECS]"
 fi
 
+# Known-negative: the RTSP egress gate must reject a request without the server
+# token and one with a wrong token. The stream is live here.
+check_rtsp_denied() {
+  local label=$1
+  local url=$2
+  capture "rtsp egress denied probe ($label)" timeout 15 \
+    ffprobe -v error -rtsp_transport tcp -i "$url" \
+    -show_entries stream=codec_type,codec_name -of json
+  if [ $? -eq 0 ]; then
+    record "rtsp-$label" FAIL "denied probe unexpectedly succeeded"
+  else
+    record "rtsp-$label" PASS "rejected ($label)"
+  fi
+}
+
+check_rtsp_denied unauthenticated "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT"
+check_rtsp_denied wrong-token "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT?token=not-the-token"
+
 capture "rtsp egress probe" timeout 15 \
   ffprobe -v error -rtsp_transport tcp \
-  -i "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT" \
+  -i "rtsp://$AGENT:$SECRET@127.0.0.1:$RTSP_PORT/live/$AGENT" \
   -show_entries stream=codec_type,codec_name -of json
 if [ $? -ne 0 ]; then
   record rtsp-video FAIL "ffprobe could not read the plaintext RTSP stream"

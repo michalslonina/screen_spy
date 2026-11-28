@@ -437,8 +437,28 @@ fi
 
 # ─────────────────────────────── RTSP egress ────────────────────────────────
 
+# Known-negative: unauthenticated and wrong-token RTSP probes must be rejected
+# by the egress gate. The stream is live here, so a nonzero ffprobe means the
+# gate refused it (not that the stream is missing).
+check_rtsp_denied() {
+  local label=$1
+  local url=$2
+  capture "rtsp egress denied probe ($label)" timeout 15 \
+    ffprobe -v error -rtsp_transport tcp -i "$url" \
+    -show_entries stream=codec_type,codec_name -of json
+  if [ $? -eq 0 ]; then
+    record "rtsp-$label" FAIL "denied probe unexpectedly succeeded"
+  else
+    record "rtsp-$label" PASS "rejected ($label)"
+  fi
+}
+
+check_rtsp_denied unauthenticated "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT"
+check_rtsp_denied wrong-token "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT?token=not-the-token"
+
 # ffprobe the RTSP egress over one transport and require exactly one H.264 and
-# exactly one AAC stream (no weaker "at least one" check).
+# exactly one AAC stream (no weaker "at least one" check). The server token is
+# presented as HTTP Basic auth (username = agent id, password = token).
 check_rtsp() {
   local label=$1
   local transport=${2:-}
@@ -446,7 +466,7 @@ check_rtsp() {
   [ -n "$transport" ] && args=(-rtsp_transport "$transport")
   capture "rtsp egress probe ($label)" timeout 15 \
     ffprobe -v error "${args[@]}" \
-    -i "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT" \
+    -i "rtsp://$AGENT:$SECRET@127.0.0.1:$RTSP_PORT/live/$AGENT" \
     -show_entries stream=codec_type,codec_name -of json
   if [ $? -ne 0 ]; then
     record "rtsp-$label-video" FAIL "ffprobe could not read the RTSP stream"

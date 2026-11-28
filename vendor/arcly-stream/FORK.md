@@ -8,8 +8,8 @@
 
 ## Local changes
 
-All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`, and
-`src/codec/av1.rs`.
+All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`,
+`src/codec/av1.rs`, and `Cargo.toml` (one new dependency).
 
 1. `src/protocol/rtp.rs`: new `AacPacketizer` (RFC 3640 AAC-hbr egress) plus a
    `MAX_AAC_AU_SIZE` constant. It carries one raw AAC access unit per RTP
@@ -45,8 +45,16 @@ All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`, and
      `pts_ms * sample_rate / 1000`.
    - PLAY over UDP sends both tracks to their per-track client RTP ports.
      H.264/H.265 behavior is unchanged.
+   - PLAY now derives the egress-gate token from the request's
+     `Authorization: Basic` header first (`basic_auth_token`: the password is
+     the token, or the user when the password is empty, or a bare value with no
+     `:`), falling back to the existing `?token=` query parameter. This lets
+     players that send Basic auth (ffmpeg, Home Assistant Generic Camera)
+     authenticate without putting the token in the URL. The query-token path is
+     unchanged.
    - Unit tests cover SDP audio advertisement, track-id parsing, ADTS stripping,
-     and deriving the AAC track from a cached config.
+     deriving the AAC track from a cached config, and Basic-auth/query-token
+     extraction.
 
 3. `src/codec/av1.rs`: behavior-neutral refactor of `parse_sequence_header`'s
    `level` binding to a single `let level = if ... { ... } else { ... }`
@@ -54,3 +62,7 @@ All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`, and
    `cargo test -p arcly-stream` works), which puts it under the workspace's
    `clippy -D warnings`; upstream's late initialization tripped
    `clippy::needless_late_init`. No parsing behavior changes.
+
+4. `Cargo.toml`: adds the `base64 = "0.22"` dependency (already pinned by the
+   workspace) so `egress.rs` can decode the `Authorization: Basic` header. No
+   other dependencies change.

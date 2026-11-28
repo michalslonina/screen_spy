@@ -23,6 +23,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+
 use super::message::{InterleavedFrame, RtspRequest};
 use super::sdp::Sdp;
 use crate::auth::{Credentials, EgressGate};
@@ -222,6 +225,37 @@ impl RtspServer {
 /// The `token` query parameter from an RTSP URI, if present.
 fn uri_token(uri: &str) -> Option<String> {
     crate::auth::token_from_query(uri)
+}
+
+/// Extract the playback token from an RTSP request: prefer the `Authorization:
+/// Basic` header (the password is the token; a client that sends only a user —
+/// empty password — has its user accepted as the token), then fall back to the
+/// `?token=` query parameter so the documented URL fallback keeps working.
+fn play_token(req: &RtspRequest) -> Option<String> {
+    basic_auth_token(&req.headers).or_else(|| uri_token(&req.uri))
+}
+
+/// Decode an `Authorization: Basic <base64(user:pass)>` header into the token it
+/// carries. The password is the token; when the password is empty the user is
+/// the token (some clients put the credential in the username field only). A
+/// bare value with no `:` is also accepted as the token.
+fn basic_auth_token(headers: &[(String, String)]) -> Option<String> {
+    let value = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.as_str())?;
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = BASE64.decode(encoded.trim()).ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let token = match text.split_once(':') {
+        Some((_, pass)) if !pass.is_empty() => pass.to_string(),
+        Some((user, _)) => user.to_string(),
+        None => text.clone(),
+    };
+    (!token.is_empty()).then_some(token)
 }
 
 /// The RTP payload type advertised for H.264 (must match the SDP `rtpmap`).
@@ -568,7 +602,7 @@ async fn serve_connection(
                     Some(key) => {
                         // Egress gate: per-app toggle + play token.
                         let allowed = match gate.as_ref() {
-                            Some(g) => g(key.clone(), uri_token(&req.uri), peer).await,
+                            Some(g) => g(key.clone(), play_token(&req), peer).await,
                             None => true,
                         };
                         if !allowed {
@@ -1158,7 +1192,13 @@ fn not_found(cseq: u32) -> String {
 }
 
 fn unauthorized(cseq: u32) -> String {
-    format!("RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n\r\n")
+    // `WWW-Authenticate` is the Basic-auth challenge: players such as ffmpeg
+    // and VLC only send credentials after the server asks for them, so a bare
+    // 401 reads as "authorization failed" instead of "present Basic auth".
+    format!(
+        "RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n\
+         WWW-Authenticate: Basic realm=\"screen-spy\"\r\n\r\n"
+    )
 }
 
 /// A fresh, hard-to-guess RTSP session id (hex), unique per connection. Seeded
@@ -1213,6 +1253,64 @@ mod tests {
         assert_eq!(uri_token("rtsp://h/live/cam").as_deref(), None);
     }
 
+    fn header(name: &str, value: &str) -> (String, String) {
+        (name.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn basic_auth_uses_password_as_the_token() {
+        use base64::Engine as _;
+        let creds = BASE64.encode("screen-spy:sekret");
+        let headers = vec![header("Authorization", &format!("Basic {creds}"))];
+        assert_eq!(basic_auth_token(&headers).as_deref(), Some("sekret"));
+    }
+
+    #[test]
+    fn basic_auth_accepts_user_only_as_the_token() {
+        use base64::Engine as _;
+        let user_only = BASE64.encode("sekret:");
+        let headers = vec![header("Authorization", &format!("Basic {user_only}"))];
+        assert_eq!(basic_auth_token(&headers).as_deref(), Some("sekret"));
+
+        // No colon at all is also a bare token.
+        let bare = BASE64.encode("sekret");
+        let headers = vec![header("Authorization", &format!("Basic {bare}"))];
+        assert_eq!(basic_auth_token(&headers).as_deref(), Some("sekret"));
+    }
+
+    #[test]
+    fn basic_auth_is_case_insensitive_and_ignores_non_basic_schemes() {
+        use base64::Engine as _;
+        let creds = BASE64.encode("u:pw");
+        let headers = vec![header("authorization", &format!("basic {creds}"))];
+        assert_eq!(basic_auth_token(&headers).as_deref(), Some("pw"));
+
+        let bearer = vec![header("Authorization", &format!("Bearer {creds}"))];
+        assert_eq!(basic_auth_token(&bearer), None);
+        assert_eq!(basic_auth_token(&[]), None);
+    }
+
+    #[test]
+    fn play_token_prefers_basic_auth_over_the_query() {
+        use base64::Engine as _;
+        let creds = BASE64.encode("u:pass");
+        let req = RtspRequest {
+            method: "PLAY".into(),
+            uri: "rtsp://h/live/cam?token=query-token".into(),
+            cseq: 1,
+            headers: vec![header("Authorization", &format!("Basic {creds}"))],
+        };
+        assert_eq!(play_token(&req).as_deref(), Some("pass"));
+
+        let query_only = RtspRequest {
+            method: "PLAY".into(),
+            uri: "rtsp://h/live/cam?token=query-token".into(),
+            cseq: 1,
+            headers: vec![],
+        };
+        assert_eq!(play_token(&query_only).as_deref(), Some("query-token"));
+    }
+
     #[test]
     fn announce_request_parses_with_body_len() {
         let req = RtspRequest::parse(
@@ -1252,6 +1350,9 @@ mod tests {
         // UDP-only request is refused with 461 (so clients retry over TCP).
         assert!(unsupported_transport(6).starts_with("RTSP/1.0 461"));
         assert!(not_found(7).starts_with("RTSP/1.0 404"));
+        // A rejected play request challenges Basic auth so players retry with
+        // credentials instead of giving up on the bare 401.
+        assert!(unauthorized(10).contains("WWW-Authenticate: Basic"));
     }
 
     #[test]

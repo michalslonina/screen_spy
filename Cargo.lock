@@ -138,6 +138,7 @@ dependencies = [
  "arc-swap",
  "arcly-stream-macros",
  "async-trait",
+ "base64 0.22.1",
  "bitflags",
  "bytes",
  "criterion",
@@ -3236,6 +3237,7 @@ dependencies = [
  "dirs",
  "rand 0.9.5",
  "serde",
+ "subtle",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
 ]
@@ -3284,7 +3286,6 @@ dependencies = [
  "screen-spy-proto",
  "serde",
  "serde_json",
- "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",

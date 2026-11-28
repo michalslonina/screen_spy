@@ -204,26 +204,34 @@ fed by the media plane.
 Live output is idle until Start Media is pressed; the camera errors until then.
 The stream key is `live/<agent_id>`.
 
-RTSP (H.264 + AAC when the agent's publisher sends audio):
+RTSP (H.264 + AAC when the agent's publisher sends audio). RTSP playback
+requires the server token as HTTP Basic auth; Home Assistant's Generic Camera
+sends it from its username/password fields automatically:
 
 | Field | Value |
 |---|---|
 | Stream source | `rtsp://<server>:8554/live/<agent_id>` |
+| Username | `<agent_id>` |
+| Password | `<server-token>` |
 | Still image URL | `http://<server>:8787/api/agents/<agent_id>/snapshot?token=<server-token>` |
 
 HLS (H.264 + AAC), with the server token in the path:
 
 `http://<server>:8787/media/hls/<agent_id>/<server-token>/index.m3u8`
 
-The HLS URL is authenticated: anyone holding it can read the stream until the
-token is rotated. Prefer RTSP on the trusted LAN. Audio is available over HLS
-and RTSP (AAC), and in the screen-spy web UI.
+Both the HLS and RTSP URLs are authenticated: anyone holding the server token
+can read the stream until the token is rotated. A player that cannot send Basic
+auth can use the RTSP query fallback instead:
+`rtsp://<server>:8554/live/<agent_id>?token=<server-token>`. Prefer RTSP on the
+trusted LAN. Audio is available over HLS and RTSP (AAC), and in the screen-spy
+web UI.
 
 ### TLS
 
 With `[tls].enabled = true`, change the still and HLS URLs from `http://` to
-`https://`; the agent's `server_url` becomes `wss://`. RTSP stays plaintext:
-`rtsp://<server>:8554/live/<agent_id>` is unaffected.
+`https://`; the agent's `server_url` becomes `wss://`. RTSP stays plaintext and
+still requires Basic auth (or `?token=`); only the control plane and HLS use
+TLS.
 
 Generic Camera's **Verify SSL certificate** option only understands the public
 trust store. For a private CA, either import `ca.crt` into the Home Assistant

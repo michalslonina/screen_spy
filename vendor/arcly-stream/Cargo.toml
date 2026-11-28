@@ -196,6 +196,9 @@ optional = true
 [dependencies.async-trait]
 version = "0.1"
 
+[dependencies.base64]
+version = "0.22"
+
 [dependencies.bitflags]
 version = "2"
 features = ["serde"]

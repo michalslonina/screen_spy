@@ -8,7 +8,6 @@ use screen_spy_proto::{
     AgentMsg, AgentStatus, AgentSummary, Capabilities, Command, ServerMsg, UiEvent,
     DEFAULT_LIVE_AUDIO, DEFAULT_LIVE_FPS, DEFAULT_LIVE_JPEG_QUALITY, DEFAULT_LIVE_MAX_WIDTH,
 };
-use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -289,13 +288,7 @@ impl Hub {
 }
 
 pub fn token_matches(expected: &str, provided: Option<&str>) -> bool {
-    let Some(provided) = provided else {
-        return false;
-    };
-    if expected.is_empty() || expected.len() != provided.len() {
-        return false;
-    }
-    expected.as_bytes().ct_eq(provided.as_bytes()).into()
+    screen_spy_common::token_matches(expected, provided)
 }
 
 pub fn token_from_headers_or_query(
