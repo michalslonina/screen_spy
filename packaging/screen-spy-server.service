@@ -1,0 +1,25 @@
+[Unit]
+Description=screen-spy control server
+Documentation=https://github.com/example/screen-spy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=screen-spy
+Group=screen-spy
+ExecStart=/usr/local/bin/screen-spy-server --config /etc/screen-spy/server.toml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

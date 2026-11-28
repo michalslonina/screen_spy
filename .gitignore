@@ -1,0 +1,11 @@
+/target
+/prototype/*/target
+__pycache__/
+*.pyc
+*.log
+*.mkv
+*.mka
+*.webm
+*.flv
+*.ts
+.DS_Store

@@ -1,0 +1,56 @@
+[package]
+name = "screen-spy-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Command-line client for the screen-spy control server"
+
+# All tests live in the screen-spy-tests executable.
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "screen-spy"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+screen-spy-proto.workspace = true
+screen-spy-common.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+toml = "0.9"
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls",
+] }
+rcgen = { version = "0.13", features = ["x509-parser"] }
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting"] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+
+# Test-only: the local HTTP/TLS integration tests start the real router.
+screen-spy-server = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+axum = { version = "0.8", optional = true }
+
+[features]
+# Exposes the test functions to the single screen-spy-tests executable.
+test-support = [
+    "dep:screen-spy-server",
+    "dep:tokio",
+    "dep:axum",
+    "screen-spy-server/test-support",
+]

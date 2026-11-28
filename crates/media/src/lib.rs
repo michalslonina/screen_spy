@@ -1,0 +1,976 @@
+//! Server-side live media plane: RTMP ingest, HLS packaging, RTSP egress.
+//!
+//! arcly-stream 0.8.3 is pinned exactly: the phase-9 media gate proved that
+//! version. One [`Engine`] serves RTMP publish; a separate [`RtspServer`] shares
+//! the same cancellation token; a supervisor polls the engine's live registry
+//! every 250 ms and attaches exactly one HLS packager per live stream.
+//!
+//! This crate deliberately contains no HTTP server. The control server serves
+//! the HLS files from [`MediaPlane::hls_dir`] through an authenticated route.
+//!
+//! **Known arcly limits (0.8.3):** RTSP egress and RTSP ANNOUNCE ingest are
+//! video-only. Do not advertise RTSP audio. RTSP playback is unauthenticated
+//! unless an `EgressGate` is wired; phase 9a does not wire one. HLS output is
+//! H.264 + AAC when the publisher sends AAC over RTMP.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use arcly_stream::inbound::IngestContext;
+use arcly_stream::packager::{HlsSegmenter, MpegTsMuxer};
+use arcly_stream::protocol::rtmp::RtmpHandler;
+use arcly_stream::protocol::rtsp::RtspServer;
+use arcly_stream::storage::FsStorage;
+use arcly_stream::{AppSpec, Engine, PlaybackRegistry, StreamKey, TokenAuthenticator};
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+mod supervisor;
+pub use supervisor::Supervisor;
+
+/// Application name every live stream is published under.
+pub const APP_NAME: &str = "live";
+pub const DEFAULT_RTMP_BIND: &str = "0.0.0.0:1935";
+pub const DEFAULT_RTSP_BIND: &str = "0.0.0.0:8554";
+/// HTTP prefix the control server serves HLS from.
+pub const HLS_ROUTE_PREFIX: &str = "/media/hls";
+/// HLS target segment length, seconds.
+pub const HLS_TARGET_SECS: u64 = 2;
+/// Segments retained in the live playlist.
+pub const HLS_WINDOW: usize = 5;
+/// Registry poll interval.
+pub const SUPERVISOR_POLL: Duration = Duration::from_millis(250);
+const TASK_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default HLS output root: `<user data dir>/screen-spy/hls`.
+pub fn default_hls_dir() -> PathBuf {
+    screen_spy_common::data_dir().join("hls")
+}
+
+/// Live media plane configuration (`[media]` in `server.toml`).
+///
+/// Disabled by default; enabling it binds the RTMP and RTSP ports. Both binds
+/// default to all interfaces, matching the server's own bind policy: firewall
+/// them to a trusted LAN/VPN.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MediaConfig {
+    pub enabled: bool,
+    pub rtmp_bind: String,
+    pub rtsp_bind: String,
+    pub hls_dir: PathBuf,
+    /// Public origin for HLS/snapshot links, e.g. `https://screen-spy.lan`.
+    /// When absent, the media endpoint returns relative HLS paths.
+    pub public_base_url: Option<String>,
+    /// Public RTSP origin, e.g. `rtsp://screen-spy.lan:8554`. When absent, the
+    /// media endpoint derives a URL from `rtsp_bind`.
+    pub public_rtsp_url: Option<String>,
+    /// Public RTMP origin agents publish to, e.g. `rtmp://screen-spy.lan:1935`.
+    /// When absent, `publish_url` derives one from `rtmp_bind` and the request
+    /// `Host` header.
+    pub public_rtmp_url: Option<String>,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rtmp_bind: DEFAULT_RTMP_BIND.to_string(),
+            rtsp_bind: DEFAULT_RTSP_BIND.to_string(),
+            hls_dir: default_hls_dir(),
+            public_base_url: None,
+            public_rtsp_url: None,
+            public_rtmp_url: None,
+        }
+    }
+}
+
+impl MediaConfig {
+    /// Commented `[media]` example for `server.toml`. The table is disabled by
+    /// default; uncomment it to run the live plane.
+    pub fn example_toml() -> String {
+        format!(
+            r#"
+# [media]                    # live H.264/AAC plane; off by default
+# enabled = false
+# rtmp_bind = "{DEFAULT_RTMP_BIND}"
+# rtsp_bind = "{DEFAULT_RTSP_BIND}"
+# hls_dir = "{}"
+# public_base_url = "https://screen-spy.example.lan"
+# public_rtsp_url = "rtsp://screen-spy.example.lan:8554"
+# public_rtmp_url = "rtmp://screen-spy.example.lan:1935"
+"#,
+            default_hls_dir().display()
+        )
+    }
+}
+
+fn parse_bind(value: &str, field: &str) -> Result<SocketAddr> {
+    value
+        .parse()
+        .with_context(|| format!("invalid {field} {value:?} (expected host:port)"))
+}
+
+/// A started live media plane.
+///
+/// `start` returns only after the engine and listeners are spawned; listener
+/// faults surface as [`MediaPlane::failed`] and cancel the shared shutdown
+/// token, so the caller can treat them as fatal.
+pub struct MediaPlane {
+    config: MediaConfig,
+    hls_dir: PathBuf,
+    failed: Arc<AtomicBool>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl MediaPlane {
+    /// Build the engine, start RTMP ingest, RTSP egress/ingest, and the HLS
+    /// supervisor under `shutdown`. `publish_secret` gates RTMP/RTSP publishes
+    /// with arcly's `TokenAuthenticator`; pass the server shared token.
+    pub fn start(
+        config: MediaConfig,
+        publish_secret: &str,
+        shutdown: CancellationToken,
+    ) -> Result<Arc<Self>> {
+        let rtmp_bind = parse_bind(&config.rtmp_bind, "rtmp_bind")?;
+        let rtsp_bind = parse_bind(&config.rtsp_bind, "rtsp_bind")?;
+        let hls_dir = config.hls_dir.clone();
+        std::fs::create_dir_all(&hls_dir)
+            .with_context(|| format!("creating HLS directory {}", hls_dir.display()))?;
+        screen_spy_common::set_private_dir(&hls_dir)
+            .with_context(|| format!("securing HLS directory {}", hls_dir.display()))?;
+
+        let mut builder = Engine::builder().application(
+            AppSpec::new(APP_NAME)
+                .gop_cache(120)
+                .broadcast_capacity(4096),
+        );
+        if !publish_secret.is_empty() {
+            builder = builder.authenticator(TokenAuthenticator::new(publish_secret));
+        }
+        let engine = builder.protocol(RtmpHandler::new(rtmp_bind)).build();
+
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut tasks = Vec::new();
+
+        // RTMP ingest (engine drivers). A bind/listener fault is fatal: log it,
+        // mark the plane failed, and cancel the shared token so the server
+        // shuts down instead of silently losing media.
+        {
+            let engine = engine.clone();
+            let token = shutdown.clone();
+            let failed = failed.clone();
+            tasks.push(tokio::spawn(async move {
+                match engine.serve_registered(token.clone()).await {
+                    Ok(()) => info!("rtmp ingest stopped"),
+                    Err(err) => {
+                        error!(error = %err, "rtmp ingest failed");
+                        failed.store(true, Ordering::SeqCst);
+                        token.cancel();
+                    }
+                }
+            }));
+        }
+
+        // RTSP egress plus ANNOUNCE ingest, under the same token.
+        {
+            let rtsp = RtspServer::new(
+                engine.clone(),
+                IngestContext::new(engine.clone()),
+                rtsp_bind,
+            );
+            let token = shutdown.clone();
+            let failed = failed.clone();
+            tasks.push(tokio::spawn(async move {
+                match rtsp.run(token.clone()).await {
+                    Ok(()) => info!("rtsp server stopped"),
+                    Err(err) => {
+                        error!(error = %err, "rtsp server failed");
+                        failed.store(true, Ordering::SeqCst);
+                        token.cancel();
+                    }
+                }
+            }));
+        }
+
+        // One HLS packager per live stream.
+        {
+            let engine = engine.clone();
+            let token = shutdown.clone();
+            let dir = hls_dir.clone();
+            tasks.push(tokio::spawn(
+                async move { supervise(engine, token, dir).await },
+            ));
+        }
+
+        info!(
+            rtmp = %rtmp_bind,
+            rtsp = %rtsp_bind,
+            hls = %hls_dir.display(),
+            "live media plane started"
+        );
+
+        Ok(Arc::new(Self {
+            config,
+            hls_dir,
+            failed,
+            tasks: Mutex::new(tasks),
+        }))
+    }
+
+    /// Root directory the HLS packagers write under (`<hls_dir>/live/<agent>`).
+    pub fn hls_dir(&self) -> &Path {
+        &self.hls_dir
+    }
+
+    /// Whether a listener or protocol task has failed since startup.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    /// The configured RTMP publish URL for one agent (token included).
+    pub fn publish_url(
+        &self,
+        secret: &str,
+        agent_id: &str,
+        fallback_host: Option<&str>,
+        now_ms: u64,
+    ) -> Result<String> {
+        publish_url(&self.config, secret, agent_id, fallback_host, now_ms)
+    }
+
+    /// Media URLs and audio capabilities for one agent.
+    pub fn media_info(
+        &self,
+        token: &str,
+        agent_id: &str,
+        fallback_host: Option<&str>,
+    ) -> MediaInfo {
+        MediaInfo::new(&self.config, token, agent_id, fallback_host)
+    }
+
+    /// Await the protocol tasks after `shutdown` is cancelled. Bounded so a
+    /// wedged task cannot hang process exit.
+    pub async fn join(&self) {
+        let tasks = {
+            let mut guard = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for task in tasks {
+            match tokio::time::timeout(TASK_JOIN_TIMEOUT, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!(error = %err, "media task failed"),
+                Err(_) => warn!("media task did not stop promptly"),
+            }
+        }
+    }
+}
+
+/// Poll the engine's live registry and keep exactly one HLS packager per stream.
+async fn supervise(engine: Arc<Engine>, shutdown: CancellationToken, hls_dir: PathBuf) {
+    let mut supervisor = Supervisor::new(APP_NAME);
+    let mut tasks: std::collections::HashMap<arcly_stream::StreamId, JoinHandle<()>> =
+        std::collections::HashMap::new();
+    let mut tick = tokio::time::interval(SUPERVISOR_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tick.tick() => {
+                // Tasks whose publisher went away (package_to returns when the
+                // stream bus closes) are removed so a reconnect can respawn.
+                let finished: Vec<_> = tasks
+                    .iter()
+                    .filter(|(_, task)| task.is_finished())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in &finished {
+                    tasks.remove(id);
+                }
+
+                let live = engine.list_streams(supervisor.app()).unwrap_or_default();
+                for id in supervisor.reconcile(&live, &finished) {
+                    let key = supervisor.key_for(&id);
+                    let Ok(handle) = engine.get_stream(&key) else {
+                        // Publish ended between list_streams and get_stream.
+                        supervisor.mark_finished(&id);
+                        continue;
+                    };
+                    let dir = hls_dir.clone();
+                    let token = shutdown.clone();
+                    let stream_id = id.clone();
+                    let prefix = hls_prefix(stream_id.as_str());
+                    let task = tokio::spawn(async move {
+                        let mut packager = HlsSegmenter::new(
+                            MpegTsMuxer::new(),
+                            FsStorage::new(dir),
+                            prefix,
+                            HLS_TARGET_SECS,
+                            HLS_WINDOW,
+                        );
+                        info!(stream = %stream_id, "hls packager started");
+                        match handle.package_to(&token, &mut packager).await {
+                            Ok(()) => info!(stream = %stream_id, "hls packager stopped"),
+                            Err(err) => warn!(
+                                stream = %stream_id,
+                                error = %err,
+                                "hls packager failed"
+                            ),
+                        }
+                    });
+                    tasks.insert(id, task);
+                }
+            }
+        }
+    }
+
+    // Shutdown: the token is cancelled, so package_to flushes the final segment
+    // and writes #EXT-X-ENDLIST. Bound each wait so one wedged task cannot hang.
+    for (_, task) in tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
+}
+
+// ------------------------------------------------------------------ pure helpers
+
+/// Whether `id` is safe to use as one HLS path component.
+///
+/// The control server advertises `[A-Za-z0-9._-]{1,64}`; leading dots (and
+/// `.`/`..`) are additionally rejected so an ID can never traverse upward.
+pub fn valid_media_agent_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Whether `file` is one of the packager's published filenames.
+pub fn valid_hls_file(file: &str) -> bool {
+    if matches!(file, "master.m3u8" | "index.m3u8") {
+        return true;
+    }
+    let Some(number) = file.strip_prefix("seg").and_then(|s| s.strip_suffix(".ts")) else {
+        return false;
+    };
+    !number.is_empty() && number.len() <= 20 && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Resolve an HLS file under `<hls_dir>/live/<agent_id>/`, or `None` when the
+/// agent id or filename fails validation.
+pub fn hls_file_path(hls_dir: &Path, agent_id: &str, file: &str) -> Option<PathBuf> {
+    if !valid_media_agent_id(agent_id) || !valid_hls_file(file) {
+        return None;
+    }
+    Some(hls_dir.join(APP_NAME).join(agent_id).join(file))
+}
+
+/// Engine prefix the packager writes under (`live/<agent_id>`).
+pub fn hls_prefix(agent_id: &str) -> String {
+    format!("{APP_NAME}/{agent_id}")
+}
+
+/// Engine key for an agent's live stream.
+pub fn stream_key(agent_id: &str) -> StreamKey {
+    StreamKey::new(APP_NAME, agent_id)
+}
+
+/// Mint an arcly publish token for `<APP_NAME>/<agent_id>`.
+///
+/// Phase 9b agents append it to the RTMP stream name (`?token=...`) or RTSP URI.
+pub fn mint_publish_token(secret: &str, agent_id: &str, expires_at: u64) -> String {
+    TokenAuthenticator::new(secret).sign(&stream_key(agent_id), expires_at)
+}
+
+/// Relative HLS route path the control server mounts.
+pub fn hls_route(agent_id: &str, token: &str, file: &str) -> String {
+    format!("{HLS_ROUTE_PREFIX}/{agent_id}/{token}/{file}")
+}
+
+/// Join a public origin with an absolute path, trimming one slash at the seam.
+pub fn join_url(base: &str, path: &str) -> String {
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
+}
+
+/// HLS URL: absolute when `base` is set, otherwise the relative route path.
+pub fn hls_url(base: Option<&str>, agent_id: &str, token: &str, file: &str) -> String {
+    let path = hls_route(agent_id, token, file);
+    match base.map(str::trim).filter(|base| !base.is_empty()) {
+        Some(base) => join_url(base, &path),
+        None => path,
+    }
+}
+
+/// Strip a port (and IPv6 brackets) from a `Host`/authority value.
+pub fn host_only(authority: &str) -> &str {
+    let authority = authority.trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+/// RTSP URL for an agent's stream.
+///
+/// Uses `public_rtsp_url` when configured; otherwise derives one from
+/// `rtsp_bind`. An unspecified bind host (`0.0.0.0`/`[::]`) falls back to the
+/// request host, then `127.0.0.1`.
+pub fn rtsp_url(
+    public_rtsp_url: Option<&str>,
+    rtsp_bind: &str,
+    fallback_host: Option<&str>,
+    agent_id: &str,
+) -> String {
+    let path = format!("/{APP_NAME}/{agent_id}");
+    if let Some(base) = public_rtsp_url
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+    {
+        return join_url(base, &path);
+    }
+    let (host, port) = match rtsp_bind.parse::<SocketAddr>() {
+        Ok(addr) if addr.ip().is_unspecified() => {
+            let host = fallback_host
+                .map(host_only)
+                .filter(|host| !host.is_empty())
+                .unwrap_or("127.0.0.1");
+            (host.to_string(), addr.port())
+        }
+        Ok(addr) => (addr.ip().to_string(), addr.port()),
+        Err(_) => ("127.0.0.1".to_string(), 8554),
+    };
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    format!("rtsp://{host}:{port}{path}")
+}
+
+/// Lifetime of a server-minted RTMP publish token.
+pub const PUBLISH_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// Build the RTMP publish URL an agent should push to.
+///
+/// Prefers `public_rtmp_url`; otherwise derives `rtmp://<host>:<port from
+/// rtmp_bind>`, using the request `Host` when the bind address is unspecified
+/// (`0.0.0.0`/`[::]`). The token is minted with [`mint_publish_token`] and
+/// expires after [`PUBLISH_TOKEN_TTL_SECS`]. Returns an error when no usable
+/// RTMP address can be derived; the error never contains the token.
+pub fn publish_url(
+    config: &MediaConfig,
+    secret: &str,
+    agent_id: &str,
+    fallback_host: Option<&str>,
+    now_ms: u64,
+) -> Result<String> {
+    if !valid_media_agent_id(agent_id) {
+        return Err(anyhow::anyhow!("invalid media agent id"));
+    }
+    let expires_at = now_ms / 1000 + PUBLISH_TOKEN_TTL_SECS;
+    let token = mint_publish_token(secret, agent_id, expires_at);
+    let path = format!("/{APP_NAME}/{agent_id}?token={token}");
+
+    if let Some(base) = config
+        .public_rtmp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+    {
+        return Ok(join_url(base, &path));
+    }
+
+    let addr: SocketAddr = config
+        .rtmp_bind
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid rtmp_bind; cannot derive a publish URL"))?;
+    let host = if addr.ip().is_unspecified() {
+        fallback_host
+            .map(host_only)
+            .filter(|host| !host.is_empty())
+            .unwrap_or("127.0.0.1")
+            .to_string()
+    } else {
+        addr.ip().to_string()
+    };
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    Ok(format!("rtmp://{host}:{}{path}", addr.port()))
+}
+
+/// Redact a publish URL's token for logging. Both the URL and its token are
+/// secrets; everything after `token=` is discarded.
+pub fn redact_publish_url(url: &str) -> String {
+    match url.split_once("token=") {
+        Some((head, _)) => format!("{head}token=REDACTED"),
+        None => url.to_string(),
+    }
+}
+
+pub fn hls_content_type(file: &str) -> &'static str {
+    if file.ends_with(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else {
+        "video/mp2t"
+    }
+}
+
+pub fn hls_cache_control(file: &str) -> &'static str {
+    if file.ends_with(".m3u8") {
+        "no-cache"
+    } else {
+        "public, max-age=5"
+    }
+}
+
+// --------------------------------------------------------------------- media info
+
+/// Audio capability flags. arcly 0.8.3 RTSP egress is video-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaAudio {
+    pub hls: bool,
+    pub rtsp: bool,
+}
+
+/// JSON returned by `GET /api/agents/{agent_id}/media`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaInfo {
+    pub agent_id: String,
+    pub hls_url: String,
+    pub rtsp_url: String,
+    pub snapshot_url: String,
+    pub audio: MediaAudio,
+}
+
+impl MediaInfo {
+    /// Build the media descriptor. The HLS URL embeds the server token in its
+    /// path because browser media elements cannot send an Authorization header.
+    pub fn new(
+        config: &MediaConfig,
+        token: &str,
+        agent_id: &str,
+        fallback_host: Option<&str>,
+    ) -> Self {
+        let base = config.public_base_url.as_deref();
+        let snapshot_path = format!("/api/agents/{agent_id}/snapshot");
+        let snapshot_url = match base.map(str::trim).filter(|base| !base.is_empty()) {
+            Some(base) => join_url(base, &snapshot_path),
+            None => snapshot_path,
+        };
+        Self {
+            agent_id: agent_id.to_string(),
+            hls_url: hls_url(base, agent_id, token, "index.m3u8"),
+            rtsp_url: rtsp_url(
+                config.public_rtsp_url.as_deref(),
+                &config.rtsp_bind,
+                fallback_host,
+                agent_id,
+            ),
+            snapshot_url,
+            // HLS carries AAC from an RTMP publisher; RTSP is video-only.
+            audio: MediaAudio {
+                hls: true,
+                rtsp: false,
+            },
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use arcly_stream::TokenAuthenticator;
+
+    fn config() -> MediaConfig {
+        MediaConfig {
+            enabled: true,
+            rtmp_bind: "127.0.0.1:1935".into(),
+            rtsp_bind: "127.0.0.1:8554".into(),
+            hls_dir: PathBuf::from("/tmp/screen-spy-hls"),
+            public_base_url: None,
+            public_rtsp_url: None,
+            public_rtmp_url: None,
+        }
+    }
+
+    #[cfg_attr(test, test)]
+    fn media_config_defaults_are_off_and_safe() {
+        let cfg = MediaConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.rtmp_bind, DEFAULT_RTMP_BIND);
+        assert_eq!(cfg.rtsp_bind, DEFAULT_RTSP_BIND);
+        assert!(cfg.hls_dir.ends_with("screen-spy/hls"));
+        assert!(cfg.public_base_url.is_none());
+        assert!(cfg.public_rtsp_url.is_none());
+        assert!(cfg.public_rtmp_url.is_none());
+        let example = MediaConfig::example_toml();
+        assert!(example.contains("# [media]"));
+        assert!(example.contains("# enabled = false"));
+        assert!(example.contains("public_rtmp_url"));
+    }
+
+    #[cfg_attr(test, test)]
+    fn media_config_parses_partial_table() {
+        let cfg: MediaConfig = toml::from_str(
+            r#"
+enabled = true
+rtmp_bind = "127.0.0.1:19350"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.rtmp_bind, "127.0.0.1:19350");
+        assert_eq!(cfg.rtsp_bind, DEFAULT_RTSP_BIND);
+        assert!(cfg.hls_dir.ends_with("screen-spy/hls"));
+    }
+
+    #[cfg_attr(test, test)]
+    fn agent_ids_are_one_safe_path_component() {
+        for ok in ["cam", "kid-pc", "a.b_c-1", "0", &"a".repeat(64)] {
+            assert!(valid_media_agent_id(ok), "should accept {ok:?}");
+        }
+        for bad in [
+            "",
+            "a/b",
+            "a\\b",
+            "..",
+            ".",
+            ".hidden",
+            "cam cam",
+            "cam\x00",
+            &"a".repeat(65),
+        ] {
+            assert!(!valid_media_agent_id(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[cfg_attr(test, test)]
+    fn hls_filenames_are_strict() {
+        for ok in ["master.m3u8", "index.m3u8", "seg0.ts", "seg123.ts"] {
+            assert!(valid_hls_file(ok), "should accept {ok:?}");
+        }
+        for bad in [
+            "",
+            "..",
+            "../index.m3u8",
+            "seg.ts",
+            "seg-1.ts",
+            "seg0.m4s",
+            "index.m3u8/..",
+            "init.mp4",
+            "master.mp4",
+        ] {
+            assert!(!valid_hls_file(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[cfg_attr(test, test)]
+    fn hls_paths_stay_under_the_stream_directory() {
+        let root = Path::new("/srv/hls");
+        assert_eq!(
+            hls_file_path(root, "cam", "index.m3u8"),
+            Some(PathBuf::from("/srv/hls/live/cam/index.m3u8"))
+        );
+        assert_eq!(hls_file_path(root, "..", "index.m3u8"), None);
+        assert_eq!(hls_file_path(root, "cam", "../secret"), None);
+        assert_eq!(
+            hls_file_path(root, "cam", "seg1.ts"),
+            Some(PathBuf::from("/srv/hls/live/cam/seg1.ts"))
+        );
+    }
+
+    #[cfg_attr(test, test)]
+    fn hls_urls_are_relative_without_a_public_origin() {
+        assert_eq!(
+            hls_url(None, "cam", "tok", "index.m3u8"),
+            "/media/hls/cam/tok/index.m3u8"
+        );
+        assert_eq!(
+            hls_url(Some("https://spy.example/"), "cam", "tok", "seg0.ts"),
+            "https://spy.example/media/hls/cam/tok/seg0.ts"
+        );
+        assert_eq!(
+            hls_url(Some("   "), "cam", "tok", "master.m3u8"),
+            "/media/hls/cam/tok/master.m3u8"
+        );
+    }
+
+    #[cfg_attr(test, test)]
+    fn rtsp_urls_use_public_origin_or_the_configured_bind() {
+        assert_eq!(
+            rtsp_url(Some("rtsp://spy.example:8554"), "0.0.0.0:8554", None, "cam"),
+            "rtsp://spy.example:8554/live/cam"
+        );
+        assert_eq!(
+            rtsp_url(None, "192.168.0.10:8554", None, "cam"),
+            "rtsp://192.168.0.10:8554/live/cam"
+        );
+        // An unspecified bind host uses the request host when available.
+        assert_eq!(
+            rtsp_url(None, "0.0.0.0:8554", Some("spy.lan:8787"), "cam"),
+            "rtsp://spy.lan:8554/live/cam"
+        );
+        assert_eq!(
+            rtsp_url(None, "0.0.0.0:8554", None, "cam"),
+            "rtsp://127.0.0.1:8554/live/cam"
+        );
+    }
+
+    #[cfg_attr(test, test)]
+    fn publish_tokens_accept_signed_and_reject_wrong_ones() {
+        let auth = TokenAuthenticator::new("secret");
+        let key = stream_key("cam");
+        let token = mint_publish_token("secret", "cam", 9_999_999_999);
+        assert!(auth.verify(&key, &token).is_ok());
+        // Wrong stream, wrong secret, and an expired token are all rejected.
+        assert!(auth.verify(&stream_key("other"), &token).is_err());
+        assert!(TokenAuthenticator::new("wrong")
+            .verify(&key, &token)
+            .is_err());
+        let expired = mint_publish_token("secret", "cam", 1);
+        assert!(auth.verify(&key, &expired).is_err());
+    }
+
+    #[cfg_attr(test, test)]
+    fn media_info_json_has_urls_and_audio_flags() {
+        let mut cfg = config();
+        cfg.public_base_url = Some("https://spy.example/".into());
+        cfg.public_rtsp_url = Some("rtsp://spy.example:8554".into());
+        let info = MediaInfo::new(&cfg, "tok", "cam", None);
+        assert_eq!(
+            info.hls_url,
+            "https://spy.example/media/hls/cam/tok/index.m3u8"
+        );
+        assert_eq!(info.rtsp_url, "rtsp://spy.example:8554/live/cam");
+        assert_eq!(
+            info.snapshot_url,
+            "https://spy.example/api/agents/cam/snapshot"
+        );
+        assert!(info.audio.hls);
+        assert!(!info.audio.rtsp);
+
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["agent_id"], "cam");
+        assert_eq!(value["audio"]["hls"], true);
+        assert_eq!(value["audio"]["rtsp"], false);
+        assert_eq!(
+            value["hls_url"],
+            "https://spy.example/media/hls/cam/tok/index.m3u8"
+        );
+    }
+
+    #[cfg_attr(test, test)]
+    fn media_info_is_relative_without_public_origins() {
+        let info = MediaInfo::new(&config(), "tok", "cam", Some("spy.lan:8787"));
+        assert_eq!(info.hls_url, "/media/hls/cam/tok/index.m3u8");
+        assert_eq!(info.snapshot_url, "/api/agents/cam/snapshot");
+        assert_eq!(info.rtsp_url, "rtsp://127.0.0.1:8554/live/cam");
+    }
+
+    #[cfg_attr(test, test)]
+    fn publish_url_uses_the_public_origin_or_derives_from_the_bind() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let mut cfg = config();
+        cfg.public_rtmp_url = Some("rtmp://spy.example:1935/".into());
+        let url = publish_url(&cfg, "secret", "cam", None, now).unwrap();
+        assert!(
+            url.starts_with("rtmp://spy.example:1935/live/cam?token="),
+            "unexpected url: {url}"
+        );
+
+        // A concrete bind host and port are used verbatim.
+        cfg.public_rtmp_url = None;
+        cfg.rtmp_bind = "192.168.0.10:19350".into();
+        let url = publish_url(&cfg, "secret", "cam", None, now).unwrap();
+        assert!(url.starts_with("rtmp://192.168.0.10:19350/live/cam?token="));
+
+        // An unspecified bind host borrows the request Host header's host but
+        // keeps the configured RTMP port.
+        cfg.rtmp_bind = "0.0.0.0:1935".into();
+        let url = publish_url(&cfg, "secret", "cam", Some("spy.lan:8787"), now).unwrap();
+        assert!(url.starts_with("rtmp://spy.lan:1935/live/cam?token="));
+
+        // IPv6 fallback hosts are bracketed; IPv6 binds are bracketed too.
+        let url = publish_url(&cfg, "secret", "cam", Some("[fd00::1]:8787"), now).unwrap();
+        assert!(url.starts_with("rtmp://[fd00::1]:1935/live/cam?token="));
+        cfg.rtmp_bind = "[::1]:1935".into();
+        let url = publish_url(&cfg, "secret", "cam", None, now).unwrap();
+        assert!(url.starts_with("rtmp://[::1]:1935/live/cam?token="));
+
+        // A missing Host falls back to loopback.
+        cfg.rtmp_bind = "0.0.0.0:1935".into();
+        let url = publish_url(&cfg, "secret", "cam", None, now).unwrap();
+        assert!(url.starts_with("rtmp://127.0.0.1:1935/live/cam?token="));
+
+        // Bad ids and unparseable binds fail without leaking a token.
+        assert!(publish_url(&cfg, "secret", "../cam", None, now).is_err());
+        cfg.rtmp_bind = "not-an-address".into();
+        let err = publish_url(&cfg, "secret", "cam", None, now).unwrap_err();
+        assert!(!format!("{err:#}").contains("token="));
+    }
+
+    #[cfg_attr(test, test)]
+    fn publish_url_tokens_verify_and_expire() {
+        let cfg = config();
+        let auth = TokenAuthenticator::new("secret");
+        let key = stream_key("cam");
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let url = publish_url(&cfg, "secret", "cam", None, now).unwrap();
+        let token = url.rsplit_once("token=").unwrap().1;
+        assert!(
+            auth.verify(&key, token).is_ok(),
+            "fresh publish token must verify"
+        );
+
+        // A token minted from an old timestamp is expired (bounded lifetime).
+        let old = publish_url(&cfg, "secret", "cam", None, 0).unwrap();
+        let old_token = old.rsplit_once("token=").unwrap().1;
+        assert!(
+            auth.verify(&key, old_token).is_err(),
+            "publish token must expire"
+        );
+    }
+
+    #[cfg_attr(test, test)]
+    fn publish_urls_are_redacted_for_logs() {
+        let url = "rtmp://spy.lan:1935/live/cam?token=supersecret";
+        let redacted = redact_publish_url(url);
+        assert!(!redacted.contains("supersecret"));
+        assert_eq!(redacted, "rtmp://spy.lan:1935/live/cam?token=REDACTED");
+        // A URL with no token is unchanged.
+        assert_eq!(
+            redact_publish_url("rtmp://spy.lan:1935/live/cam"),
+            "rtmp://spy.lan:1935/live/cam"
+        );
+    }
+
+    /// Real engine start/stop. Off by default so the normal suite binds no
+    /// ports; set `SCREEN_SPY_MEDIA_ENGINE_TEST=1` to run it.
+    #[cfg_attr(test, test)]
+    fn engine_starts_and_stops_when_enabled() {
+        if std::env::var_os("SCREEN_SPY_MEDIA_ENGINE_TEST").is_none() {
+            println!(
+                "SKIP  media::engine_starts_and_stops_when_enabled \
+                 (set SCREEN_SPY_MEDIA_ENGINE_TEST=1 to run)"
+            );
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "screen-spy-media-engine-test-{}",
+            std::process::id()
+        ));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let cfg = MediaConfig {
+                enabled: true,
+                rtmp_bind: "127.0.0.1:0".into(),
+                rtsp_bind: "127.0.0.1:0".into(),
+                hls_dir: dir.clone(),
+                public_base_url: None,
+                public_rtsp_url: None,
+                public_rtmp_url: None,
+            };
+            let token = CancellationToken::new();
+            let plane = MediaPlane::start(cfg, "secret", token.clone()).expect("media plane start");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(!plane.failed(), "media listeners failed to start");
+            token.cancel();
+            plane.join().await;
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn cases() -> Vec<(&'static str, fn())> {
+        vec![
+            (
+                "media_config_defaults_are_off_and_safe",
+                media_config_defaults_are_off_and_safe,
+            ),
+            (
+                "media_config_parses_partial_table",
+                media_config_parses_partial_table,
+            ),
+            (
+                "agent_ids_are_one_safe_path_component",
+                agent_ids_are_one_safe_path_component,
+            ),
+            ("hls_filenames_are_strict", hls_filenames_are_strict),
+            (
+                "hls_paths_stay_under_the_stream_directory",
+                hls_paths_stay_under_the_stream_directory,
+            ),
+            (
+                "hls_urls_are_relative_without_a_public_origin",
+                hls_urls_are_relative_without_a_public_origin,
+            ),
+            (
+                "rtsp_urls_use_public_origin_or_the_configured_bind",
+                rtsp_urls_use_public_origin_or_the_configured_bind,
+            ),
+            (
+                "publish_tokens_accept_signed_and_reject_wrong_ones",
+                publish_tokens_accept_signed_and_reject_wrong_ones,
+            ),
+            (
+                "media_info_json_has_urls_and_audio_flags",
+                media_info_json_has_urls_and_audio_flags,
+            ),
+            (
+                "media_info_is_relative_without_public_origins",
+                media_info_is_relative_without_public_origins,
+            ),
+            (
+                "publish_url_uses_the_public_origin_or_derives_from_the_bind",
+                publish_url_uses_the_public_origin_or_derives_from_the_bind,
+            ),
+            (
+                "publish_url_tokens_verify_and_expire",
+                publish_url_tokens_verify_and_expire,
+            ),
+            (
+                "publish_urls_are_redacted_for_logs",
+                publish_urls_are_redacted_for_logs,
+            ),
+            (
+                "engine_starts_and_stops_when_enabled",
+                engine_starts_and_stops_when_enabled,
+            ),
+        ]
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub fn test_cases() -> Vec<(&'static str, fn())> {
+    let mut cases = supervisor::cases();
+    cases.extend(tests::cases());
+    cases
+}

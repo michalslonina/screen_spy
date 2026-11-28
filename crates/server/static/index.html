@@ -1,0 +1,827 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>screen-spy</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0c1117;
+    --panel: #141b23;
+    --panel-2: #10161d;
+    --line: #26303c;
+    --text: #d7e0ea;
+    --muted: #8494a7;
+    --accent: #4cc2a6;
+    --accent-dim: #2d7a68;
+    --warn: #e0a45c;
+    --bad: #e06c75;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body {
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+    min-height: 100vh;
+  }
+  h1, h2 { margin: 0; font-weight: 600; }
+  h1 { font-size: 17px; letter-spacing: .02em; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line);
+    background: var(--panel-2); position: sticky; top: 0; z-index: 5;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand .mark {
+    width: 10px; height: 10px; border-radius: 50%; background: var(--accent);
+    box-shadow: 0 0 12px var(--accent-dim); align-self: center;
+  }
+  .head-right { display: flex; align-items: center; gap: 10px; }
+  .muted { color: var(--muted); }
+  main {
+    display: grid; grid-template-columns: 280px minmax(0, 1fr);
+    gap: 16px; padding: 16px 20px 40px; max-width: 1500px; margin: 0 auto;
+  }
+  .content { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 14px; min-width: 0;
+  }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .card > h2 { margin-bottom: 10px; }
+  .pill {
+    font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted); white-space: nowrap;
+  }
+  .pill.online { color: #08120f; background: var(--accent); border-color: var(--accent); }
+  .pill.connecting { color: var(--warn); border-color: var(--warn); }
+  .pill.offline { color: var(--bad); border-color: var(--bad); }
+  button, .btn-link {
+    font: inherit; font-size: 13px; border-radius: 7px; border: 1px solid var(--accent-dim);
+    background: var(--accent-dim); color: #ecfffa; padding: 6px 12px; cursor: pointer;
+    text-decoration: none; display: inline-block;
+  }
+  button:hover, .btn-link:hover { filter: brightness(1.12); }
+  button:disabled { opacity: .45; cursor: default; filter: none; }
+  button.ghost { background: transparent; color: var(--text); border-color: var(--line); }
+  .agents { display: flex; flex-direction: column; gap: 8px; }
+  .agent {
+    display: flex; align-items: center; gap: 9px; width: 100%; text-align: left;
+    background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+    padding: 9px 10px; border-radius: 8px;
+  }
+  .agent.sel { border-color: var(--accent); background: #12251f; }
+  .agent .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .agent .dot.on { background: var(--accent); }
+  .agent-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  .agent-main strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
+  .agent-main small { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+  .badges { display: flex; gap: 4px; flex: none; }
+  .badges em {
+    font-style: normal; font-size: 10px; text-transform: uppercase; letter-spacing: .06em;
+    padding: 2px 5px; border-radius: 4px; background: #3a2c1a; color: var(--warn);
+  }
+  .badges em.live { background: #152e29; color: var(--accent); }
+  .view {
+    position: relative; background: #000; border: 1px solid var(--line); border-radius: 8px;
+    min-height: 220px; display: flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  canvas { width: 100%; height: auto; max-height: 62vh; object-fit: contain; display: block; }
+  .empty-view {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--muted); text-align: center; padding: 16px; pointer-events: none;
+  }
+  .empty { color: var(--muted); font-size: 13px; }
+  .live-actions { display: flex; align-items: center; gap: 8px; }
+  .row { display: flex; align-items: center; gap: 10px; margin-top: 9px; flex-wrap: wrap; }
+  .status { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; font-size: 13px; }
+  .status dt { color: var(--muted); }
+  .status dd { margin: 0; overflow-wrap: anywhere; }
+  .status dd.bad { color: var(--bad); }
+  .form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+  .form label.check { flex-direction: row; align-items: center; gap: 5px; padding-bottom: 6px; }
+  input[type=number], input[type=password] {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 7px; font: inherit; font-size: 13px; width: 86px;
+  }
+  input[type=password] { width: 100%; }
+  input:focus { outline: 1px solid var(--accent-dim); }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+  tbody tr:hover { background: var(--panel-2); }
+  td.name { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+  pre {
+    margin: 0; padding: 9px; background: var(--panel-2); border: 1px solid var(--line);
+    border-radius: 7px; max-height: 260px; overflow: auto; font-size: 11.5px;
+    white-space: pre-wrap; overflow-wrap: anywhere; color: #b9c7d6;
+  }
+  .events { max-height: 260px; overflow: auto; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
+  .event { padding: 4px 7px; border-left: 2px solid var(--line); color: var(--muted); overflow-wrap: anywhere; }
+  .event.warn { border-color: var(--warn); color: var(--warn); }
+  .event.error { border-color: var(--bad); color: var(--bad); }
+  .overlay {
+    position: fixed; inset: 0; background: rgba(4, 7, 10, .82); display: flex;
+    align-items: center; justify-content: center; z-index: 20; padding: 20px;
+  }
+  .login-card { width: min(420px, 100%); display: flex; flex-direction: column; gap: 12px; }
+  .login-card p { margin: 0; color: var(--muted); font-size: 13px; }
+  #toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+    background: #1b2733; border: 1px solid var(--line); color: var(--text);
+    padding: 9px 15px; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    max-width: min(560px, 90vw); z-index: 30; font-size: 13px;
+  }
+  #toast.bad { border-color: var(--bad); color: var(--bad); }
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; padding: 12px; }
+    .grid2 { grid-template-columns: 1fr; }
+    .agents { flex-direction: row; overflow-x: auto; }
+    .agent { min-width: 220px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="mark"></span>
+    <h1>screen-spy</h1>
+    <span id="version" class="muted"></span>
+  </div>
+  <div class="head-right">
+    <span id="conn" class="pill offline">offline</span>
+    <button id="tokenBtn" class="ghost" type="button">token</button>
+  </div>
+</header>
+
+<main>
+  <aside class="card">
+    <div class="card-head"><h2>Agents</h2><span id="agentCount" class="muted">0</span></div>
+    <div id="agents" class="agents"><p class="empty">No agents connected.</p></div>
+  </aside>
+
+  <section class="content">
+    <div class="card">
+      <div class="card-head">
+        <h2>Live</h2>
+        <div class="live-actions">
+          <span id="liveBadge" class="muted">not watching</span>
+          <button id="watchBtn" type="button" disabled>Watch</button>
+          <button id="stopBtn" class="ghost" type="button" disabled>Stop</button>
+        </div>
+      </div>
+      <div class="view">
+        <canvas id="canvas"></canvas>
+        <div id="viewEmpty" class="empty-view">Select an agent, then press Watch.</div>
+      </div>
+      <div class="row">
+        <button id="audioBtn" class="ghost" type="button" disabled>Enable audio</button>
+        <span id="audioState" class="muted">audio off</span>
+        <span id="fps" class="muted"></span>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>Status</h2>
+        <dl id="status" class="status"><dt>—</dt><dd>No agent selected.</dd></dl>
+      </div>
+      <div class="card">
+        <h2>Controls</h2>
+        <form id="captureForm" class="form">
+          <label>FPS <input id="capFps" type="number" min="0.2" max="5" step="0.1" value="1"></label>
+          <label>CRF <input id="capCrf" type="number" min="10" max="63" value="42"></label>
+          <label>Width <input id="capWidth" type="number" min="320" max="3840" step="2" value="1280"></label>
+          <button type="submit">Apply capture</button>
+          <button id="pauseBtn" class="ghost" type="button">Pause</button>
+        </form>
+        <form id="liveForm" class="form" style="margin-top:10px">
+          <label>Live FPS <input id="liveFps" type="number" min="0.5" max="15" step="0.5" value="5"></label>
+          <label>Max width <input id="liveWidth" type="number" min="320" max="1280" step="2" value="960"></label>
+          <label>JPEG q <input id="liveQuality" type="number" min="10" max="95" value="60"></label>
+          <label class="check"><input id="liveAudio" type="checkbox" checked> audio</label>
+          <button type="submit">Apply live</button>
+        </form>
+        <form id="retentionForm" class="form" style="margin-top:10px">
+          <label>Days <input id="retDays" type="number" min="1" max="3650" value="7"></label>
+          <label>Max GB <input id="retGb" type="number" min="1" step="1" value="20"></label>
+          <button type="submit">Apply retention</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Segments</h2>
+        <div class="live-actions">
+          <span id="segCount" class="muted"></span>
+          <button id="segRefresh" class="ghost" type="button">Refresh</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Started</th><th>Duration</th><th>Size</th><th>Resolution</th><th>Audio</th><th></th></tr></thead>
+          <tbody id="segments"><tr><td colspan="7" class="empty">No agent selected.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <div class="card-head"><h2>Logs</h2><button id="logRefresh" class="ghost" type="button">Refresh</button></div>
+        <pre id="logs">No agent selected.</pre>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Events</h2></div>
+        <div id="events" class="events"><p class="empty">Nothing yet.</p></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="login" class="overlay" hidden>
+  <form id="loginForm" class="card login-card">
+    <h2>Connect</h2>
+    <p>Paste the server token. It is kept in this browser's localStorage and sent to the control server over this origin.</p>
+    <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="server token">
+    <button type="submit">Connect</button>
+  </form>
+</div>
+
+<div id="toast" hidden></div>
+
+<script>
+"use strict";
+
+const TOKEN_KEY = "screen-spy-token";
+const $ = (sel) => document.querySelector(sel);
+
+const state = {
+  token: "",
+  ws: null,
+  wsSeq: 0,
+  reconnect: null,
+  agents: [],
+  selected: null,
+  watching: null,
+  status: null,
+  pending: new Map(),
+  requestId: 0,
+  audioCtx: null,
+  gain: null,
+  audioEnabled: false,
+  audioNext: 0,
+  decoding: false,
+  frameCount: 0,
+  fpsStart: 0,
+  toastTimer: null,
+};
+
+function esc(value) {
+  return String(value == null ? "" : value).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function toast(message, bad) {
+  const el = $("#toast");
+  el.textContent = message;
+  el.className = bad ? "bad" : "";
+  el.hidden = false;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => { el.hidden = true; }, bad ? 7000 : 3500);
+}
+
+function humanBytes(value) {
+  let n = Number(value) || 0;
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+  return n.toFixed(i ? 1 : 0) + " " + units[i];
+}
+
+function humanDuration(ms) {
+  let s = Math.round((Number(ms) || 0) / 1000);
+  const h = Math.floor(s / 3600); s -= h * 3600;
+  const m = Math.floor(s / 60); s -= m * 60;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function fmtNum(n) {
+  return Number.isFinite(Number(n)) ? Number(n).toFixed(1).replace(/\.0$/, "") : "?";
+}
+
+function setConn(kind, text) {
+  const el = $("#conn");
+  el.className = "pill " + kind;
+  el.textContent = text;
+}
+
+function showLogin() {
+  $("#login").hidden = false;
+  const input = $("#tokenInput");
+  input.value = state.token;
+  input.focus();
+  input.select();
+}
+
+function connect() {
+  clearTimeout(state.reconnect);
+  state.reconnect = null;
+  if (!state.token) { showLogin(); return; }
+
+  if (state.ws) {
+    state.wsSeq += 1;
+    state.ws.onclose = null;
+    try { state.ws.close(); } catch (_) {}
+    state.ws = null;
+  }
+
+  const seq = ++state.wsSeq;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  let ws;
+  try {
+    ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(state.token)}`);
+  } catch (err) {
+    toast("cannot open websocket: " + err.message, true);
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+  state.ws = ws;
+  setConn("connecting", "connecting");
+
+  ws.onopen = () => { if (seq === state.wsSeq) setConn("online", "online"); };
+  ws.onmessage = onMessage;
+  ws.onclose = () => {
+    if (seq !== state.wsSeq) return;
+    setConn("offline", "offline");
+    state.watching = null;
+    state.status = null;
+    renderWatch();
+    for (const pending of state.pending.values()) pending.reject(new Error("connection closed"));
+    state.pending.clear();
+    if (state.token) state.reconnect = setTimeout(connect, 3000);
+  };
+}
+
+function onMessage(event) {
+  if (typeof event.data === "string") {
+    let msg;
+    try { msg = JSON.parse(event.data); } catch (_) { return; }
+    handleEvent(msg);
+    return;
+  }
+  if (event.data instanceof ArrayBuffer) handleMedia(event.data);
+}
+
+function handleEvent(msg) {
+  switch (msg.type) {
+    case "hello":
+      $("#version").textContent = "v" + msg.version;
+      break;
+    case "agents":
+      state.agents = Array.isArray(msg.agents) ? msg.agents : [];
+      if (state.selected) {
+        const agent = currentAgent();
+        if (agent) applyStatus(agent.status);
+      }
+      renderAgents();
+      break;
+    case "watch_ok":
+      state.watching = msg.agent_id;
+      state.frameCount = 0;
+      state.fpsStart = performance.now();
+      renderWatch();
+      toast("live stream started");
+      break;
+    case "command_result": {
+      const pending = state.pending.get(msg.request_id);
+      if (pending) {
+        state.pending.delete(msg.request_id);
+        if (msg.ok) pending.resolve(msg.data);
+        else pending.reject(new Error(msg.error || "command failed"));
+      }
+      if (msg.ok && msg.data && msg.data.capture_fps !== undefined) applyStatus(msg.data);
+      break;
+    }
+    case "agent_event":
+      addEvent(`${msg.agent_id}: ${msg.message}`, msg.level);
+      break;
+    case "error":
+      toast(msg.message, true);
+      addEvent(msg.message, "error");
+      break;
+    case "pong":
+      break;
+  }
+}
+
+function handleMedia(buffer) {
+  if (buffer.byteLength < 9) return;
+  const view = new DataView(buffer);
+  const kind = view.getUint8(0);
+  const ts = Number(view.getBigUint64(1, false));
+  const payload = new Uint8Array(buffer, 9);
+
+  if (kind === 1) {
+    if (state.decoding) return;
+    state.decoding = true;
+    const blob = new Blob([payload], { type: "image/jpeg" });
+    createImageBitmap(blob).then((bitmap) => {
+      const canvas = $("#canvas");
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+      }
+      canvas.getContext("2d").drawImage(bitmap, 0, 0);
+      bitmap.close();
+      $("#viewEmpty").hidden = true;
+      countFrame();
+    }).catch(() => {}).finally(() => { state.decoding = false; });
+    return;
+  }
+
+  if (kind === 2) playAudio(payload, ts);
+}
+
+function countFrame() {
+  state.frameCount += 1;
+  const now = performance.now();
+  if (now - state.fpsStart >= 1000) {
+    const fps = state.frameCount * 1000 / (now - state.fpsStart);
+    $("#fps").textContent = `${fps.toFixed(1)} fps live`;
+    state.frameCount = 0;
+    state.fpsStart = now;
+  }
+}
+
+function ensureAudio() {
+  try {
+    if (!state.audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      try { state.audioCtx = new Ctx({ sampleRate: 48000 }); }
+      catch (_) { state.audioCtx = new Ctx(); }
+      state.gain = state.audioCtx.createGain();
+      state.gain.gain.value = 1;
+      state.gain.connect(state.audioCtx.destination);
+      state.audioNext = 0;
+    }
+    if (state.audioCtx.state === "suspended") state.audioCtx.resume();
+  } catch (err) {
+    toast("audio unavailable: " + err.message, true);
+    return false;
+  }
+  state.audioEnabled = true;
+  state.gain.gain.value = 1;
+  $("#audioState").textContent = "audio on";
+  $("#audioBtn").textContent = "Audio off";
+  return true;
+}
+
+function playAudio(payload, ts) {
+  if (!state.audioEnabled || !state.audioCtx || state.audioCtx.state !== "running") return;
+  const samples = Math.floor(payload.byteLength / 2);
+  const frames = Math.floor(samples / 2);
+  if (frames <= 0) return;
+  const pcm = new Int16Array(payload.buffer, payload.byteOffset, samples);
+  const ctx = state.audioCtx;
+  const buffer = ctx.createBuffer(2, frames, 48000);
+  const left = buffer.getChannelData(0);
+  const right = buffer.getChannelData(1);
+  for (let i = 0; i < frames; i += 1) {
+    left[i] = pcm[i * 2] / 32768;
+    right[i] = pcm[i * 2 + 1] / 32768;
+  }
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(state.gain);
+  const now = ctx.currentTime;
+  if (state.audioNext < now - 0.05 || state.audioNext > now + 0.6) state.audioNext = now + 0.04;
+  source.start(state.audioNext);
+  state.audioNext += buffer.duration;
+}
+
+function currentAgent() {
+  return state.agents.find((agent) => agent.agent_id === state.selected) || null;
+}
+
+function renderAgents() {
+  const box = $("#agents");
+  $("#agentCount").textContent = String(state.agents.length);
+  if (!state.agents.length) {
+    box.innerHTML = '<p class="empty">No agents connected.</p>';
+    return;
+  }
+  box.innerHTML = state.agents.map((agent) => {
+    const s = agent.status || {};
+    const badges = [
+      s.paused ? '<em>paused</em>' : "",
+      s.live ? '<em class="live">live</em>' : "",
+    ].join("");
+    return `<button class="agent ${agent.agent_id === state.selected ? "sel" : ""}" type="button" data-id="${esc(agent.agent_id)}">
+      <span class="dot ${agent.online ? "on" : "off"}"></span>
+      <span class="agent-main">
+        <strong>${esc(agent.hostname || agent.agent_id)}</strong>
+        <small>${esc(agent.os || "?")} · ${esc(agent.version || "?")}</small>
+      </span>
+      <span class="badges">${badges}</span>
+    </button>`;
+  }).join("");
+}
+
+function selectAgent(agentId) {
+  if (state.selected === agentId) return;
+  if (state.watching) {
+    send({ type: "unwatch" });
+    state.watching = null;
+  }
+  state.selected = agentId;
+  const agent = currentAgent();
+  applyStatus(agent ? agent.status : null);
+  renderAgents();
+  renderWatch();
+  $("#watchBtn").disabled = false;
+  $("#stopBtn").disabled = true;
+  $("#logs").textContent = "Loading…";
+  $("#segments").innerHTML = '<tr><td colspan="7" class="empty">Loading…</td></tr>';
+  command({ action: "status" }, agentId).then(applyStatus).catch(() => {});
+  refreshLogs();
+  refreshSegments();
+}
+
+function applyStatus(status) {
+  state.status = status || null;
+  const s = state.status;
+  const box = $("#status");
+  if (!s) {
+    box.innerHTML = "<dt>—</dt><dd>No agent selected.</dd>";
+    return;
+  }
+  const rows = [
+    ["Paused", s.paused ? "yes" : "no"],
+    ["Capture", `${fmtNum(s.capture_fps)} fps → ${fmtNum(s.effective_fps)} effective`],
+    ["Encoder", s.encoder || "—"],
+    ["CRF / width", `${s.crf} / ${s.width}px`],
+    ["Segment length", `${s.segment_secs}s`],
+    ["Monitor", s.monitor || "—"],
+    ["Audio", s.audio_enabled ? (s.audio_source || "enabled") : "off"],
+    ["Live", s.live ? `${fmtNum(s.live_fps)} fps` : "off"],
+    ["Current", s.current_segment ? `${s.current_segment} (${humanBytes(s.current_segment_bytes)})` : "—"],
+    ["Stored", `${s.segments_total} segments, ${humanBytes(s.storage_bytes)}`],
+    ["Uptime", humanDuration((s.uptime_secs || 0) * 1000)],
+    ["Last frame", s.last_frame_ms ? new Date(s.last_frame_ms).toLocaleTimeString() : "—"],
+  ];
+  if (s.last_error) rows.push(["Last error", s.last_error, true]);
+  box.innerHTML = rows.map(([key, value, bad]) =>
+    `<dt>${esc(key)}</dt><dd class="${bad ? "bad" : ""}">${esc(value)}</dd>`
+  ).join("");
+  $("#pauseBtn").textContent = s.paused ? "Resume" : "Pause";
+}
+
+function renderWatch() {
+  const watching = Boolean(state.watching);
+  $("#liveBadge").textContent = watching ? `watching ${state.watching}` : "not watching";
+  $("#watchBtn").disabled = !state.selected;
+  $("#watchBtn").textContent = watching ? "Restart" : "Watch";
+  $("#stopBtn").disabled = !watching;
+  $("#audioBtn").disabled = !watching;
+  if (!watching) {
+    $("#fps").textContent = "";
+    $("#viewEmpty").hidden = false;
+    $("#viewEmpty").textContent = state.selected
+      ? "Not watching. Press Watch to stream frames."
+      : "Select an agent, then press Watch.";
+  } else if ($("#viewEmpty").hidden === false && !$("#viewEmpty").textContent.startsWith("Waiting")) {
+    $("#viewEmpty").textContent = "Waiting for frames…";
+  }
+}
+
+function send(message) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    toast("not connected", true);
+    return false;
+  }
+  state.ws.send(JSON.stringify(message));
+  return true;
+}
+
+function command(cmd, agentId, options) {
+  const target = agentId || state.selected;
+  const opts = options || {};
+  if (!target) return Promise.reject(new Error("no agent selected"));
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    return Promise.reject(new Error("not connected"));
+  }
+  const requestId = ++state.requestId;
+  return new Promise((resolve, reject) => {
+    state.pending.set(requestId, { resolve, reject });
+    try {
+      state.ws.send(JSON.stringify({
+        type: "command", agent_id: target, request_id: requestId, command: cmd,
+      }));
+    } catch (err) {
+      state.pending.delete(requestId);
+      reject(err);
+      return;
+    }
+    setTimeout(() => {
+      if (state.pending.delete(requestId)) reject(new Error(`${cmd.action} timed out`));
+    }, 30000);
+    if (opts.label) toast(opts.label);
+  });
+}
+
+async function refreshSegments() {
+  if (!state.selected) return;
+  try {
+    const data = await command({ action: "list_segments", limit: 200 });
+    renderSegments(Array.isArray(data) ? data : []);
+  } catch (err) {
+    $("#segments").innerHTML = `<tr><td colspan="7" class="empty">${esc(err.message)}</td></tr>`;
+  }
+}
+
+function renderSegments(segments) {
+  $("#segCount").textContent = `${segments.length} shown`;
+  if (!segments.length) {
+    $("#segments").innerHTML = '<tr><td colspan="7" class="empty">No segments yet.</td></tr>';
+    return;
+  }
+  const agent = encodeURIComponent(state.selected);
+  const token = encodeURIComponent(state.token);
+  $("#segments").innerHTML = segments.map((segment) => {
+    const name = String(segment.name || "");
+    const href = `/api/agents/${agent}/segments/${encodeURIComponent(name)}?token=${token}`;
+    return `<tr>
+      <td class="name" title="${esc(name)}">${esc(name)}</td>
+      <td>${segment.started_ms ? esc(new Date(segment.started_ms).toLocaleString()) : "—"}</td>
+      <td>${humanDuration(segment.duration_ms)}</td>
+      <td>${humanBytes(segment.bytes)}</td>
+      <td>${segment.width || "?"}×${segment.height || "?"}</td>
+      <td>${segment.has_audio ? "yes" : "no"}</td>
+      <td><a class="btn-link" href="${href}">download</a></td>
+    </tr>`;
+  }).join("");
+}
+
+async function refreshLogs() {
+  if (!state.selected) return;
+  try {
+    const data = await command({ action: "get_logs", lines: 300 });
+    const lines = (data && Array.isArray(data.lines)) ? data.lines : [];
+    $("#logs").textContent = lines.length ? lines.join("\n") : "(no log lines)";
+  } catch (err) {
+    $("#logs").textContent = err.message;
+  }
+}
+
+function addEvent(text, level) {
+  const box = $("#events");
+  const empty = box.querySelector(".empty");
+  if (empty) empty.remove();
+  const item = document.createElement("div");
+  item.className = "event " + (level === "error" || level === "warn" ? level : "");
+  item.textContent = `${new Date().toLocaleTimeString()} ${text}`;
+  box.prepend(item);
+  while (box.children.length > 200) box.lastChild.remove();
+}
+
+$("#agents").addEventListener("click", (event) => {
+  const button = event.target.closest(".agent");
+  if (button && button.dataset.id) selectAgent(button.dataset.id);
+});
+
+$("#watchBtn").addEventListener("click", () => {
+  if (!state.selected) return;
+  ensureAudio();
+  state.watching = state.selected;
+  $("#viewEmpty").hidden = false;
+  $("#viewEmpty").textContent = "Waiting for frames…";
+  renderWatch();
+  send({ type: "watch", agent_id: state.selected });
+});
+
+$("#stopBtn").addEventListener("click", () => {
+  send({ type: "unwatch" });
+  state.watching = null;
+  renderWatch();
+});
+
+$("#audioBtn").addEventListener("click", () => {
+  if (state.audioEnabled) {
+    state.audioEnabled = false;
+    if (state.gain) state.gain.gain.value = 0;
+    $("#audioState").textContent = "audio off";
+    $("#audioBtn").textContent = "Enable audio";
+  } else {
+    ensureAudio();
+  }
+});
+
+$("#pauseBtn").addEventListener("click", async () => {
+  if (!state.selected) return;
+  const paused = !(state.status && state.status.paused);
+  try {
+    const status = await command({ action: "set_capture", paused });
+    applyStatus(status);
+    toast(paused ? "capture paused" : "capture resumed");
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("#captureForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!state.selected) return toast("no agent selected", true);
+  try {
+    const status = await command({
+      action: "set_capture",
+      fps: Number($("#capFps").value),
+      crf: Number($("#capCrf").value),
+      width: Number($("#capWidth").value),
+    });
+    applyStatus(status);
+    toast("capture settings applied");
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("#liveForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!state.selected) return toast("no agent selected", true);
+  ensureAudio();
+  if (!state.watching) {
+    state.watching = state.selected;
+    renderWatch();
+    send({ type: "watch", agent_id: state.selected });
+  }
+  try {
+    await command({
+      action: "start_live",
+      fps: Number($("#liveFps").value),
+      max_width: Number($("#liveWidth").value),
+      jpeg_quality: Number($("#liveQuality").value),
+      audio: $("#liveAudio").checked,
+    });
+    toast("live settings applied");
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("#retentionForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!state.selected) return toast("no agent selected", true);
+  const days = Number($("#retDays").value);
+  const gb = Number($("#retGb").value);
+  try {
+    const result = await command({
+      action: "set_retention",
+      days,
+      max_bytes: Math.round(gb * 1024 * 1024 * 1024),
+    });
+    const removed = result && Array.isArray(result.removed) ? result.removed.length : 0;
+    toast(`retention applied${removed ? `, removed ${removed} segment(s)` : ""}`);
+    refreshSegments();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("#segRefresh").addEventListener("click", refreshSegments);
+$("#logRefresh").addEventListener("click", refreshLogs);
+
+$("#tokenBtn").addEventListener("click", showLogin);
+$("#loginForm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const token = $("#tokenInput").value.trim();
+  if (!token) return;
+  state.token = token;
+  localStorage.setItem(TOKEN_KEY, token);
+  $("#login").hidden = true;
+  connect();
+});
+
+(function init() {
+  const params = new URLSearchParams(location.search);
+  const urlToken = params.get("token");
+  if (urlToken) {
+    localStorage.setItem(TOKEN_KEY, urlToken);
+    history.replaceState(null, "", location.pathname);
+  }
+  try { state.token = localStorage.getItem(TOKEN_KEY) || ""; } catch (_) { state.token = ""; }
+  renderWatch();
+  if (state.token) connect();
+  else showLogin();
+})();
+</script>
+</body>
+</html>

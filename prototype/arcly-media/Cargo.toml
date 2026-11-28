@@ -1,0 +1,38 @@
+[package]
+name = "arcly-prototype"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+# Standalone: do not become a member of the parent screen-spy workspace.
+[workspace]
+
+[[bin]]
+name = "arcly-prototype"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned exactly: this prototype gates on 0.8.3 specifically.
+arcly-stream = { version = "=0.8.3", features = [
+    "rtmp",
+    "rtsp",
+    "hls",
+    "mpegts",
+    "storage-fs",
+    "auth-token",
+    "ingest",
+] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "signal",
+    "time",
+    "net",
+    "io-util",
+    "sync",
+    "fs",
+] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

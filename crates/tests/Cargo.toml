@@ -1,0 +1,28 @@
+[package]
+name = "screen-spy-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "screen-spy-tests"
+path = "src/main.rs"
+test = false
+
+# `cargo test --workspace` builds and runs this single test executable.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+harness = false
+
+[dependencies]
+screen-spy-proto = { workspace = true, features = ["test-support"] }
+screen-spy-media = { workspace = true, features = ["test-support"] }
+screen-spy-agent = { workspace = true, features = ["test-support"] }
+screen-spy-server = { workspace = true, features = ["test-support"] }
+screen-spy-cli = { workspace = true, features = ["test-support"] }

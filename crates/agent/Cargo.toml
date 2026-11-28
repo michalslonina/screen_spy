@@ -1,0 +1,54 @@
+[package]
+name = "screen-spy-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# All tests live in the screen-spy-tests executable.
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "screen-spy-agent"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+screen-spy-proto.workspace = true
+screen-spy-common.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures-util.workspace = true
+chrono.workspace = true
+base64.workspace = true
+clap = { version = "4", features = ["derive"] }
+toml = "0.9"
+xcap = "0.9"
+image = "0.25"
+rusqlite = { version = "0.43", features = ["bundled"] }
+hostname = "0.4"
+dirs = "6"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+
+# Test-only: the wss tests start the real server with a generated PKI.
+screen-spy-server = { workspace = true, optional = true }
+
+[features]
+# Exposes the test functions to the single screen-spy-tests executable.
+test-support = ["dep:screen-spy-server", "screen-spy-server/test-support"]

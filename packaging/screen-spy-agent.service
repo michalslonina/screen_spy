@@ -1,0 +1,15 @@
+[Unit]
+Description=screen-spy capture agent
+Documentation=https://github.com/example/screen-spy
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/screen-spy-agent --config %h/.config/screen-spy/agent.toml
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target

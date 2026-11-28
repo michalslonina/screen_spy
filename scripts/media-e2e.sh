@@ -1,0 +1,454 @@
+#!/usr/bin/env bash
+# End-to-end gate for the screen-spy live media plane (phase 9a).
+#
+# Self-testing:
+#   * known-positive: ffmpeg makes H.264/AAC, ffprobe sees both
+#   * known-negative: ffprobe exits nonzero on a missing file, and the HLS
+#     route rejects a bad token instead of serving media
+# Both controls abort loudly; a broken harness never prints PASS.
+#
+# Full command output is appended to ~/.cache/larg-logs/$(date +%F).log.
+# The release build runs under ~/.local/bin/mnice.
+#
+# Exit: 0 = every required item passed; 1 = a required item failed;
+#       2/3/4 = environment/control/build failure.
+
+set -u
+set -o pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+BIN="$ROOT/target/release/screen-spy-server"
+LOG_DIR="$HOME/.cache/larg-logs"
+mkdir -p "$LOG_DIR"
+LOG="$LOG_DIR/$(date +%F).log"
+MNICE="$HOME/.local/bin/mnice"
+
+TMP=$(mktemp -d /tmp/screen-spy-media-e2e.XXXXXX)
+CFG="$TMP/server.toml"
+HLS_DIR="$TMP/hls"
+POS_MP4="$TMP/positive.mp4"
+ROUTE_PLAYLIST="$TMP/route-index.m3u8"
+PUB_LOG="$TMP/publisher.log"
+
+SERVER_PID=""
+PUB_PID=""
+GATE_FAIL=0
+
+declare -a ORDER=()
+declare -A RESULT=()
+declare -A DETAIL=()
+
+record() {
+  local name=$1 status=$2 detail=${3:-}
+  ORDER+=("$name")
+  RESULT["$name"]=$status
+  DETAIL["$name"]=$detail
+  [ "$status" = PASS ] || GATE_FAIL=1
+}
+
+record_info() {
+  local name=$1 status=$2 detail=${3:-}
+  ORDER+=("$name")
+  RESULT["$name"]=$status
+  DETAIL["$name"]=$detail
+}
+
+finish() {
+  echo
+  echo "screen-spy live media e2e gate"
+  echo "log: $LOG"
+  printf '%-28s %-10s %s\n' "ITEM" "RESULT" "DETAIL"
+  printf '%-28s %-10s %s\n' "----" "------" "------"
+  local key
+  for key in "${ORDER[@]}"; do
+    printf '%-28s %-10s %s\n' "$key" "${RESULT[$key]:-MISSING}" "${DETAIL[$key]:-}"
+  done
+  echo
+  if [ "$GATE_FAIL" -ne 0 ]; then
+    echo "GATE: FAIL"
+    exit 1
+  fi
+  echo "GATE: PASS"
+  exit 0
+}
+
+abort_control() {
+  echo
+  echo "CONTROL FAILURE: $*" >&2
+  echo "=== $(date -Is) CONTROL FAILURE: $*" >>"$LOG"
+  echo "Harness is not trustworthy; refusing to run the gate." >&2
+  exit 3
+}
+
+cleanup() {
+  set +e
+  [ -n "$PUB_PID" ] && kill -TERM "$PUB_PID" 2>/dev/null
+  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill -KILL "$SERVER_PID" 2>/dev/null
+  fi
+}
+trap cleanup EXIT
+
+log_cmd() {
+  local desc=$1
+  shift
+  printf '=== %s :: %s ::' "$(date -Is)" "$desc" >>"$LOG"
+  printf ' %q' "$@" >>"$LOG"
+  printf '\n' >>"$LOG"
+  "$@" >>"$LOG" 2>&1
+  local rc=$?
+  printf '=== exit %d :: %s\n' "$rc" "$desc" >>"$LOG"
+  return "$rc"
+}
+
+CAPTURE_OUT=""
+capture() {
+  local desc=$1
+  shift
+  printf '=== %s :: %s\n' "$(date -Is)" "$desc" >>"$LOG"
+  CAPTURE_OUT=$("$@" 2>>"$LOG")
+  local rc=$?
+  printf '%s\n' "$CAPTURE_OUT" >>"$LOG"
+  printf '=== exit %d :: %s\n' "$rc" "$desc" >>"$LOG"
+  return "$rc"
+}
+
+wait_port() {
+  local host=$1 port=$2 tries=$3 i=0
+  while [ "$i" -lt "$tries" ]; do
+    if (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null; then
+      exec 3>&- 3<&- 2>/dev/null
+      return 0
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# wait_hls <dir> <min_segments> <tries_250ms>
+wait_hls() {
+  local dir=$1 min=$2 tries=$3 i=0 n
+  while [ "$i" -lt "$tries" ]; do
+    if [ -f "$dir/index.m3u8" ]; then
+      n=$(find "$dir" -maxdepth 1 -type f -name 'seg*.ts' 2>/dev/null | wc -l)
+      [ "$n" -ge "$min" ] && return 0
+    fi
+    sleep 0.25
+    i=$((i + 1))
+  done
+  return 1
+}
+
+codecs_of_json() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("parse-error")
+    sys.exit(0)
+print(" ".join("%s:%s" % (s.get("codec_type", ""), s.get("codec_name", ""))
+               for s in d.get("streams", [])))
+'
+}
+
+pick_port() {
+  python3 -c 'import socket
+s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
+
+stop_pid() {
+  local p=$1 i=0
+  [ -z "$p" ] && return 0
+  if kill -0 "$p" 2>/dev/null; then
+    kill -TERM "$p" 2>/dev/null
+    while [ "$i" -lt 30 ]; do
+      kill -0 "$p" 2>/dev/null || break
+      sleep 0.1
+      i=$((i + 1))
+    done
+    kill -KILL "$p" 2>/dev/null
+  fi
+  wait "$p" 2>/dev/null
+  return 0
+}
+
+# ─────────────────────────── environment / controls ─────────────────────────
+
+for tool in ffmpeg ffprobe curl python3 pgrep; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    echo "$tool not found; cannot run the gate" >&2
+    exit 2
+  }
+done
+[ -x "$MNICE" ] || {
+  echo "mnice not found at $MNICE; long builds must run under mnice" >&2
+  exit 2
+}
+
+capture "control: generate known-positive H.264/AAC sample" \
+  ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "testsrc2=size=160x120:rate=10" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000" \
+  -t 3 -c:v libx264 -preset ultrafast -g 20 -pix_fmt yuv420p \
+  -c:a aac -f mp4 "$POS_MP4" \
+  || abort_control "ffmpeg could not generate the H.264/AAC sample"
+
+capture "control: ffprobe known-positive" \
+  ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$POS_MP4" \
+  || abort_control "ffprobe failed on a file it must read"
+POS_CODECS=$CAPTURE_OUT
+printf '%s\n' "$POS_CODECS" | grep -qx h264 \
+  || abort_control "known-positive sample has no h264: [$POS_CODECS]"
+printf '%s\n' "$POS_CODECS" | grep -qx aac \
+  || abort_control "known-positive sample has no aac: [$POS_CODECS]"
+record control-positive PASS "h264+aac"
+
+capture "control: ffprobe known-negative (nonexistent file)" \
+  ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$TMP/definitely-not-here.mp4"
+NEG_RC=$?
+[ "$NEG_RC" -ne 0 ] \
+  || abort_control "ffprobe unexpectedly succeeded on a nonexistent file"
+record control-negative PASS "ffprobe exited $NEG_RC"
+
+# ─────────────────────────────── build ──────────────────────────────────────
+
+if ! log_cmd "cargo build --release" \
+  bash -c 'cd "$1" && shift && exec "$@"' _ "$ROOT" "$MNICE" cargo build --release; then
+  echo "build failed; full output in $LOG" >&2
+  exit 4
+fi
+[ -x "$BIN" ] || {
+  echo "missing binary $BIN" >&2
+  exit 4
+}
+
+# ───────────────────────────── start server ─────────────────────────────────
+
+HTTP_PORT=$(pick_port)
+RTMP_PORT=$(pick_port)
+RTSP_PORT=$(pick_port)
+while [ "$RTMP_PORT" = "$HTTP_PORT" ] || [ "$RTSP_PORT" = "$HTTP_PORT" ] \
+   || [ "$RTSP_PORT" = "$RTMP_PORT" ]; do
+  RTMP_PORT=$(pick_port)
+  RTSP_PORT=$(pick_port)
+done
+
+AGENT="med-$$"
+SECRET="e2e-secret-$$"
+mkdir -p "$HLS_DIR"
+
+cat >"$CFG" <<EOF
+bind = "127.0.0.1:$HTTP_PORT"
+token = "$SECRET"
+
+[media]
+enabled = true
+rtmp_bind = "127.0.0.1:$RTMP_PORT"
+rtsp_bind = "127.0.0.1:$RTSP_PORT"
+hls_dir = "$HLS_DIR"
+EOF
+
+"$BIN" --config "$CFG" >>"$LOG" 2>&1 &
+SERVER_PID=$!
+printf '=== %s :: server pid %d http=%d rtmp=%d rtsp=%d\n' \
+  "$(date -Is)" "$SERVER_PID" "$HTTP_PORT" "$RTMP_PORT" "$RTSP_PORT" >>"$LOG"
+
+HTTP_OK=0
+for _ in $(seq 1 100); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$HTTP_PORT/health")
+  [ "$code" = 200 ] && { HTTP_OK=1; break; }
+  sleep 0.1
+done
+wait_port 127.0.0.1 "$RTMP_PORT" 100 && RTMP_OK=1 || RTMP_OK=0
+wait_port 127.0.0.1 "$RTSP_PORT" 100 && RTSP_OK=1 || RTSP_OK=0
+if [ "$HTTP_OK" -ne 1 ] || [ "$RTMP_OK" -ne 1 ] || [ "$RTSP_OK" -ne 1 ]; then
+  record listeners FAIL "http=$HTTP_OK rtmp=$RTMP_OK rtsp=$RTSP_OK"
+  finish
+fi
+record listeners PASS "http+rtmp+rtsp listening"
+
+# Known-negative for auth: the route must not serve without the server token.
+BAD_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/not-the-token/index.m3u8")
+case "$BAD_CODE" in
+  401|404) record control-negative-auth PASS "bad token returned $BAD_CODE" ;;
+  *) abort_control "HLS route served or errored unexpectedly for a bad token: HTTP $BAD_CODE" ;;
+esac
+
+capture "mint publish token" "$BIN" --config "$CFG" --mint-media-token "$AGENT"
+[ -n "$CAPTURE_OUT" ] || abort_control "server printed no publish token"
+TOKEN=$CAPTURE_OUT
+printf '=== publish token: %s\n' "$TOKEN" >>"$LOG"
+
+# ─────────────────────────── RTMP -> HLS (H.264+AAC) ────────────────────────
+
+ffmpeg -hide_banner -loglevel warning -re \
+  -f lavfi -i "testsrc2=size=640x360:rate=30" \
+  -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
+  -t 25 \
+  -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -pix_fmt yuv420p \
+  -c:a aac -b:a 128k -ar 48000 -ac 2 \
+  -f flv "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT?token=$TOKEN" \
+  >"$PUB_LOG" 2>&1 &
+PUB_PID=$!
+printf '=== %s :: publisher pid %d\n' "$(date -Is)" "$PUB_PID" >>"$LOG"
+
+if ! wait_hls "$HLS_DIR/live/$AGENT" 2 100; then
+  record rtmp-to-hls FAIL "no playlist/2 segments in 25 s"
+  record hls-route FAIL "no HLS output"
+  record hls-video FAIL "no HLS output"
+  record hls-audio FAIL "no HLS output"
+  record rtsp-video FAIL "no HLS output"
+  finish
+fi
+SEGS=$(find "$HLS_DIR/live/$AGENT" -maxdepth 1 -type f -name 'seg*.ts' | wc -l)
+record rtmp-to-hls PASS "$SEGS segments under live/$AGENT"
+
+# Playlist through the authenticated HTTP route (server shared token; the
+# minted token is only for RTMP publish).
+ROUTE_CODE=$(curl -s -o "$ROUTE_PLAYLIST" -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$SECRET/index.m3u8")
+if [ "$ROUTE_CODE" = 200 ] && head -n 1 "$ROUTE_PLAYLIST" | grep -q '^#EXTM3U'; then
+  record hls-route PASS "HTTP 200, authenticated playlist"
+else
+  record hls-route FAIL "HTTP $ROUTE_CODE or playlist body invalid"
+fi
+
+# A segment through the same route.
+SEG=$(find "$HLS_DIR/live/$AGENT" -maxdepth 1 -type f -name 'seg*.ts' | sort | tail -n 1)
+SEG_NAME=$(basename "$SEG")
+SEG_CODE=$(curl -s -o "$TMP/route-segment.ts" -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$SECRET/$SEG_NAME")
+if [ "$SEG_CODE" = 200 ] && cmp -s "$SEG" "$TMP/route-segment.ts"; then
+  record hls-segment PASS "$SEG_NAME matches disk"
+else
+  record hls-segment FAIL "HTTP $SEG_CODE for $SEG_NAME"
+fi
+
+capture "hls ffprobe streams" timeout 15 \
+  ffprobe -v error -allowed_extensions ALL \
+  -i "$HLS_DIR/live/$AGENT/index.m3u8" \
+  -show_entries stream=codec_type,codec_name -of json
+if [ $? -ne 0 ]; then
+  record hls-video FAIL "ffprobe failed on the playlist"
+  record hls-audio FAIL "ffprobe failed on the playlist"
+else
+  CODECS=$(codecs_of_json "$CAPTURE_OUT")
+  printf 'hls codecs: %s\n' "$CODECS" >>"$LOG"
+  [ "$(printf '%s\n' "$CODECS" | grep -o 'video:h264' | wc -l)" -eq 1 ] \
+    && record hls-video PASS "exactly one video:h264" \
+    || record hls-video FAIL "want one video:h264, saw [$CODECS]"
+  [ "$(printf '%s\n' "$CODECS" | grep -o 'audio:aac' | wc -l)" -eq 1 ] \
+    && record hls-audio PASS "exactly one audio:aac" \
+    || record hls-audio FAIL "want one audio:aac, saw [$CODECS]"
+fi
+
+# ─────────────────────────────── RTSP egress ────────────────────────────────
+
+if ! kill -0 "$PUB_PID" 2>/dev/null; then
+  # The probes overran the publisher; restart a short one for RTSP.
+  ffmpeg -hide_banner -loglevel warning -re \
+    -f lavfi -i "testsrc2=size=640x360:rate=30" \
+    -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
+    -t 10 \
+    -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -pix_fmt yuv420p \
+    -c:a aac -b:a 128k -ar 48000 -ac 2 \
+    -f flv "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT?token=$TOKEN" \
+    >>"$PUB_LOG" 2>&1 &
+  PUB_PID=$!
+  sleep 1
+fi
+
+capture "rtsp egress probe" timeout 10 \
+  ffprobe -v error -rtsp_transport tcp \
+  -i "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT" \
+  -show_entries stream=codec_type,codec_name -of json
+if [ $? -ne 0 ]; then
+  record rtsp-video FAIL "ffprobe could not read the RTSP stream"
+  record_info rtsp-audio ABSENT "no media served"
+else
+  RTSP_CODECS=$(codecs_of_json "$CAPTURE_OUT")
+  printf 'rtsp codecs: %s\n' "$RTSP_CODECS" >>"$LOG"
+  printf '%s\n' "$RTSP_CODECS" | grep -q 'video:h264' \
+    && record rtsp-video PASS "video:h264" \
+    || record rtsp-video FAIL "no video:h264: [$RTSP_CODECS]"
+  if printf '%s\n' "$RTSP_CODECS" | grep -q 'audio:'; then
+    record_info rtsp-audio PRESENT "$RTSP_CODECS"
+  else
+    record_info rtsp-audio ABSENT "video-only (arcly 0.8.3 RTSP egress)"
+  fi
+fi
+
+# Media info endpoint advertises the HLS audio capability but not RTSP audio.
+capture "media info" curl -fsS \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/media?token=$SECRET"
+if [ $? -eq 0 ]; then
+  INFO_OK=$(printf '%s' "$CAPTURE_OUT" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("parse-error"); sys.exit(0)
+ok = (d.get("audio", {}).get("hls") is True
+      and d.get("audio", {}).get("rtsp") is False
+      and "index.m3u8" in d.get("hls_url", "")
+      and "/live/" in d.get("rtsp_url", ""))
+print("ok" if ok else "bad")
+')
+  [ "$INFO_OK" = ok ] \
+    && record media-info PASS "hls_audio=true rtsp_audio=false" \
+    || record media-info FAIL "unexpected JSON: $CAPTURE_OUT"
+else
+  record media-info FAIL "GET /api/agents/$AGENT/media failed"
+fi
+
+# ─────────────────────────── resources (informational) ──────────────────────
+
+if [ -r "/proc/$SERVER_PID/stat" ]; then
+  TICKS=$(getconf CLK_TCK 2>/dev/null || echo 100)
+  T0=$(awk '{ print $14 + $15 }' "/proc/$SERVER_PID/stat")
+  sleep 1
+  T1=$(awk '{ print $14 + $15 }' "/proc/$SERVER_PID/stat")
+  RSS_KB=$(awk '/^VmRSS:/ { print $2 }' "/proc/$SERVER_PID/status")
+  CPU_PCT=$(awk -v a="$T0" -v b="$T1" -v t="$TICKS" \
+    'BEGIN { printf "%.1f", (b - a) * 100 / t }')
+  record_info resources INFO "RSS ${RSS_KB:-?} kB, CPU ${CPU_PCT}% (1 s, one publisher)"
+else
+  record_info resources UNKNOWN "server exited before sampling"
+fi
+
+# ───────────────────────────── graceful SIGTERM ─────────────────────────────
+
+kill -TERM "$SERVER_PID" 2>/dev/null
+START_NS=$(date +%s%N)
+( sleep 5; kill -KILL "$SERVER_PID" 2>/dev/null ) &
+KILLER=$!
+wait "$SERVER_PID"
+SERVER_RC=$?
+kill "$KILLER" 2>/dev/null
+wait "$KILLER" 2>/dev/null
+ELAPSED_MS=$(( ($(date +%s%N) - START_NS) / 1000000 ))
+
+if [ "$SERVER_RC" -eq 0 ]; then
+  record sigterm PASS "exited 0 in ${ELAPSED_MS} ms"
+else
+  record sigterm FAIL "exit $SERVER_RC after ${ELAPSED_MS} ms (137 = had to kill)"
+fi
+SERVER_PID=""
+
+# ─────────────────────────────── orphan check ───────────────────────────────
+
+stop_pid "$PUB_PID"
+PUB_PID=""
+sleep 0.5
+ORPHANS=$(pgrep -af "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT" 2>/dev/null || true)
+if [ -z "$ORPHANS" ]; then
+  record no-orphans PASS "no publisher ffmpeg left behind"
+else
+  printf 'orphans:\n%s\n' "$ORPHANS" >>"$LOG"
+  record no-orphans FAIL "$(printf '%s' "$ORPHANS" | head -n 1)"
+fi
+
+finish

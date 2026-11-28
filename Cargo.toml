@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/common",
+    "crates/media",
+    "crates/agent",
+    "crates/server",
+    "crates/cli",
+    "crates/tests",
+]
+# Plain `cargo build` builds the shipped binaries and their shared libraries;
+# the test runner is opt-in.
+default-members = [
+    "crates/proto",
+    "crates/common",
+    "crates/media",
+    "crates/agent",
+    "crates/server",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.85"
+
+[workspace.dependencies]
+screen-spy-proto = { path = "crates/proto" }
+screen-spy-common = { path = "crates/common" }
+screen-spy-media = { path = "crates/media" }
+screen-spy-agent = { path = "crates/agent" }
+screen-spy-server = { path = "crates/server" }
+screen-spy-cli = { path = "crates/cli" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+futures-util = "0.3"
+chrono = { version = "0.4", features = ["clock"] }
+base64 = "0.22"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
