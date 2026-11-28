@@ -1,0 +1,149 @@
+# CI for screen_spy.
+#
+# Job `checks` — formatting, lint, the single workspace test executable, and a
+# release build.
+#
+# Job `e2e` — the live-media gates. Each gate runs as its own step so the log
+# names the script that failed:
+#     scripts/media-e2e.sh          RTMP -> HLS, server only
+#     scripts/cli-e2e.sh            CLI against a real server + synthetic agent
+#     scripts/agent-media-e2e.sh    agent-driven RTMP -> HLS + RTSP
+#     scripts/tls-e2e.sh            HTTPS/mTLS control plane, wss agents, HLS
+#     scripts/ha-mqtt-e2e.sh        Home Assistant MQTT bridge + test broker
+# They bind high ports on 127.0.0.1, drive real ffmpeg/ffprobe/curl/openssl,
+# and build the release binaries themselves.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: fmt / clippy / test / release build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Native prerequisites, derived from the actual build scripts:
+      #   libpipewire-0.3-dev  pipewire-sys (pkg-config libpipewire-0.3) and
+      #                        libspa-sys (pkg-config libspa-0.2; pulled in by
+      #                        this package) — both reached via xcap -> ashpd
+      #   libclang-dev         bindgen in pipewire-sys/build.rs
+      #   libxcb1-dev          xcb crate links `-lxcb` (xcap X11 path)
+      #   libwayland-dev       wayland-sys probes `wayland-client`
+      #                        (xcap -> libwayshot-xcap, client_system)
+      #   libgbm-dev           gbm-sys links `-lgbm` (libwayshot-xcap)
+      #   libegl-dev           khronos-egl's `static` feature probes `egl`
+      #   pkg-config           system-deps / wayland-sys / khronos-egl probes
+      #   build-essential      cc for ring and rusqlite's bundled SQLite
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libclang-dev \
+            libpipewire-0.3-dev \
+            libxcb1-dev \
+            libwayland-dev \
+            libgbm-dev \
+            libegl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy --workspace --all-targets --all-features
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      # crates/tests is a `harness = false` executable that prints its own
+      # "N passed, N failed, N total" summary, not libtest's line. The step
+      # passes or fails on cargo's exit code alone.
+      - name: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features
+
+      - name: cargo build --release
+        run: cargo build --release
+
+  e2e:
+    name: live-media e2e gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same native build prerequisites as `checks` (the gates build release
+      # themselves), plus the tools the gates assert on. pgrep comes from
+      # procps; od from coreutils is already on the image. The gates use a
+      # command-backed synthetic audio source, so no PulseAudio/PipeWire server
+      # is needed at runtime.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libclang-dev \
+            libpipewire-0.3-dev \
+            libxcb1-dev \
+            libwayland-dev \
+            libgbm-dev \
+            libegl-dev \
+            ffmpeg \
+            openssl \
+            curl \
+            python3 \
+            procps
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Every gate aborts if ~/.local/bin/mnice is missing; on a runner there
+      # is nothing to yield to, so provide an exec-through shim.
+      - name: Provide mnice shim
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nexec "$@"\n' > "$HOME/.local/bin/mnice"
+          chmod +x "$HOME/.local/bin/mnice"
+
+      - name: scripts/media-e2e.sh
+        timeout-minutes: 25
+        run: bash scripts/media-e2e.sh
+
+      - name: scripts/cli-e2e.sh
+        timeout-minutes: 25
+        run: bash scripts/cli-e2e.sh
+
+      - name: scripts/agent-media-e2e.sh
+        timeout-minutes: 25
+        run: bash scripts/agent-media-e2e.sh
+
+      - name: scripts/tls-e2e.sh
+        timeout-minutes: 25
+        run: bash scripts/tls-e2e.sh
+
+      - name: scripts/ha-mqtt-e2e.sh
+        timeout-minutes: 25
+        run: bash scripts/ha-mqtt-e2e.sh
