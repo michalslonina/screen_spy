@@ -12,6 +12,8 @@
 #   * HLS fetched over HTTPS (curl --cacert --cert --key) is h264+aac
 #   * RTSP remains plaintext and carries H.264 + AAC
 #   * a second server with client_auth = none accepts a CA-only HLS fetch
+#   * a third server with client_auth = optional accepts CA-only and mTLS API
+#     calls, and rejects a foreign-CA client certificate at the handshake
 #   * both processes exit 0 on SIGTERM and leave no publisher behind
 #
 # Self-testing controls: openssl must verify the generated server certificate
@@ -45,6 +47,8 @@ SERVER_KEY="$PKI/server.key"
 CLIENT_CRT="$PKI/client.crt"
 CLIENT_KEY="$PKI/client.key"
 WRONG_CA="$WRONG_PKI/wrongca.crt"
+WRONG_CLIENT_CRT="$WRONG_PKI/wrongclient.crt"
+WRONG_CLIENT_KEY="$WRONG_PKI/wrongclient.key"
 SERVER_CFG="$TMP/server-tls.toml"
 SERVER_CFG_NONE="$TMP/server-tls-none.toml"
 AGENT_CFG="$TMP/agent-wss.toml"
@@ -60,6 +64,16 @@ SERVER_LOG="$TMP/server-tls.out"
 SERVER_LOG_NONE="$TMP/server-none.out"
 AGENT_LOG="$TMP/agent-wss.out"
 AGENT_LOG_NONE="$TMP/agent-ca-only.out"
+SERVER_CFG_OPT="$TMP/server-tls-opt.toml"
+AGENT_CFG_OPT="$TMP/agent-ca-only-opt.toml"
+HLS_DIR3="$TMP/hls-optional"
+AGENT_DATA3="$TMP/agent-data3"
+SNAP_OPT="$TMP/snapshot-opt.jpg"
+OPT_AGENTS_JSON="$TMP/opt-agents.json"
+OPT_AGENTS_MTLS_JSON="$TMP/opt-agents-mtls.json"
+SERVER_LOG_OPT="$TMP/server-opt.out"
+AGENT_LOG_OPT="$TMP/agent-opt.out"
+WRONG_CLIENT_ERR="$TMP/opt-wrong-client.err"
 
 SERVER_PID=""
 AGENT_PID=""
@@ -339,6 +353,24 @@ NEG_RC=$?
 [ "$NEG_RC" -ne 0 ] \
   || abort_control "openssl accepted a certificate from a foreign CA"
 record control-negative PASS "foreign CA rejected (openssl exit $NEG_RC)"
+
+capture "pki issue wrong CA client" "$CLI_BIN" pki issue --name wrongclient \
+  --ca wrongca --client --dir "$WRONG_PKI" \
+  || abort_control "could not issue a client certificate from the foreign CA"
+for f in "$WRONG_CLIENT_CRT" "$WRONG_CLIENT_KEY"; do
+  [ -s "$f" ] || abort_control "pki did not write $f"
+done
+
+capture "control: wrong client verifies under the foreign CA" \
+  openssl verify -CAfile "$WRONG_CA" "$WRONG_CLIENT_CRT"
+[ $? -eq 0 ] && printf '%s\n' "$CAPTURE_OUT" | grep -q ': OK' \
+  || abort_control "foreign-CA client cert did not verify against its own CA: $CAPTURE_OUT"
+
+capture "control: wrong client rejected by the server CA" \
+  openssl verify -CAfile "$CA" "$WRONG_CLIENT_CRT"
+NEG_RC=$?
+[ "$NEG_RC" -ne 0 ] \
+  || abort_control "foreign-CA client cert verified against the server CA"
 
 # ─────────────────── server run 1: client_auth = required ───────────────────
 
@@ -737,6 +769,163 @@ if [ "$(json_field "$START_BODY" data.media.active)" = true ] \
     >/dev/null 2>&1 || true
 else
   record ca-only-hls FAIL "CA-only media start/HLS failed: $START_BODY"
+fi
+
+stop_pid "$AGENT_PID"; AGENT_PID=""
+stop_pid "$SERVER_PID"; SERVER_PID=""
+
+# ───────────── server run 3: client_auth = optional ────────────────
+
+mkdir -p "$HLS_DIR3" "$AGENT_DATA3"
+cat >"$SERVER_CFG_OPT" <<EOF
+bind = "127.0.0.1:$HTTP_PORT"
+token = "$SECRET"
+
+[tls]
+enabled = true
+cert = "$SERVER_CRT"
+key = "$SERVER_KEY"
+client_ca = "$CA"
+client_auth = "optional"
+
+[media]
+enabled = true
+rtmp_bind = "127.0.0.1:$RTMP_PORT"
+rtsp_bind = "127.0.0.1:$RTSP_PORT"
+hls_dir = "$HLS_DIR3"
+public_rtmp_url = "rtmp://127.0.0.1:$RTMP_PORT"
+EOF
+
+"$SERVER_BIN" --config "$SERVER_CFG_OPT" >>"$SERVER_LOG_OPT" 2>&1 &
+SERVER_PID=$!
+printf '=== %s :: server pid %d client_auth=optional\n' \
+  "$(date -Is)" "$SERVER_PID" >>"$LOG"
+
+OPT_OK=0
+for _ in $(seq 1 100); do
+  code=$(curl_ca_only -o /dev/null -w '%{http_code}' \
+    "https://127.0.0.1:$HTTP_PORT/health" 2>/dev/null || true)
+  [ "$code" = 200 ] && { OPT_OK=1; break; }
+  sleep 0.1
+done
+if [ "$OPT_OK" -ne 1 ]; then
+  record opt-ca-only-health FAIL "CA-only health never returned 200"
+  record opt-ca-only-agents FAIL "no optional server"
+  record opt-mtls-agents FAIL "no optional server"
+  record opt-neg-wrong-ca-client FAIL "no optional server"
+  record opt-neg-wrong-token FAIL "no optional server"
+  record opt-agent-wss FAIL "no optional server"
+  record opt-snapshot-ca-only FAIL "no optional server"
+  stop_pid "$SERVER_PID"; SERVER_PID=""
+  finish
+fi
+record opt-ca-only-health PASS "CA-only HTTPS health under optional"
+
+# Known-positive, absent certificate: CA-only client completes the handshake
+# and fetches an authenticated endpoint.
+code=$(curl_ca_only -o "$OPT_AGENTS_JSON" -w '%{http_code}' \
+  "https://127.0.0.1:$HTTP_PORT/api/agents?token=$SECRET")
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$code" = 200 ] \
+   && python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$OPT_AGENTS_JSON" 2>/dev/null; then
+  record opt-ca-only-agents PASS "CA-only /api/agents returned 200 JSON"
+else
+  printf 'opt-ca-only-agents body: %s\n' "$(cat "$OPT_AGENTS_JSON" 2>/dev/null)" >>"$LOG"
+  record opt-ca-only-agents FAIL "rc=$rc HTTP=$code"
+fi
+
+# Known-positive, present certificate: an mTLS client still works when client
+# auth is optional, not just required.
+code=$(curl_mtls -o "$OPT_AGENTS_MTLS_JSON" -w '%{http_code}' \
+  "https://127.0.0.1:$HTTP_PORT/api/agents?token=$SECRET")
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$code" = 200 ] \
+   && python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$OPT_AGENTS_MTLS_JSON" 2>/dev/null; then
+  record opt-mtls-agents PASS "mTLS /api/agents returned 200 JSON under optional"
+else
+  printf 'opt-mtls-agents body: %s\n' "$(cat "$OPT_AGENTS_MTLS_JSON" 2>/dev/null)" >>"$LOG"
+  record opt-mtls-agents FAIL "rc=$rc HTTP=$code"
+fi
+
+# Known-negative: optional still rejects a certificate the server CA did not
+# issue; rustls' optional verifier only skips validation for a missing cert.
+code=$(curl -sS --cacert "$CA" --cert "$WRONG_CLIENT_CRT" --key "$WRONG_CLIENT_KEY" \
+  -o /dev/null -w '%{http_code}' "https://127.0.0.1:$HTTP_PORT/health" \
+  2>"$WRONG_CLIENT_ERR")
+rc=$?
+# A non-zero exit alone would also pass if the server were simply down, so the
+# error must name the TLS failure: the server's alert or the client's own
+# certificate rejection.
+if [ "$rc" -ne 0 ] && grep -Eqi 'alert|unknown ca|certificate|handshake' "$WRONG_CLIENT_ERR"; then
+  record opt-neg-wrong-ca-client PASS "foreign-CA client cert rejected at handshake (curl rc $rc, HTTP $code)"
+elif [ "$rc" -ne 0 ]; then
+  printf 'opt-neg-wrong-ca-client stderr: %s\n' "$(cat "$WRONG_CLIENT_ERR")" >>"$LOG"
+  record opt-neg-wrong-ca-client FAIL "curl failed without a TLS error (rc $rc): $(head -n 1 "$WRONG_CLIENT_ERR")"
+else
+  record opt-neg-wrong-ca-client FAIL "foreign-CA client cert was accepted (HTTP $code)"
+fi
+
+# Known-negative: dropping the certificate does not drop API auth; a CA-only
+# client with a wrong token must still get 401.
+code=$(curl_ca_only -o /dev/null -w '%{http_code}' \
+  "https://127.0.0.1:$HTTP_PORT/api/agents?token=not-the-token")
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$code" = 401 ]; then
+  record opt-neg-wrong-token PASS "CA-only wrong token -> 401 under optional"
+else
+  record opt-neg-wrong-token FAIL "rc=$rc HTTP=$code (want 401)"
+fi
+
+# CA-only agent over wss and a CA-only snapshot: the same authenticated fetch
+# works end-to-end without a client certificate.
+cat >"$AGENT_CFG_OPT" <<EOF
+server_url = "wss://127.0.0.1:$HTTP_PORT/agent"
+agent_id = "$AGENT"
+token = "$SECRET"
+data_dir = "$AGENT_DATA3"
+synthetic = true
+capture_fps = 1.0
+paused = false
+
+[tls]
+ca_cert = "$CA"
+
+[media]
+fps = 10
+max_width = 640
+bitrate_kbps = 1200
+audio = true
+preset = "ultrafast"
+gop_secs = 2
+EOF
+
+"$AGENT_BIN" --config "$AGENT_CFG_OPT" >>"$AGENT_LOG_OPT" 2>&1 &
+AGENT_PID=$!
+printf '=== %s :: agent pid %d over wss, CA only, client_auth=optional\n' \
+  "$(date -Is)" "$AGENT_PID" >>"$LOG"
+
+ONLINE=0
+for _ in $(seq 1 120); do
+  agent_online ca-only && { ONLINE=1; break; }
+  sleep 0.1
+done
+if [ "$ONLINE" -ne 1 ]; then
+  record opt-agent-wss FAIL "agent did not connect over wss with CA only"
+  record opt-snapshot-ca-only FAIL "no agent"
+  stop_pid "$AGENT_PID"; AGENT_PID=""
+  stop_pid "$SERVER_PID"; SERVER_PID=""
+  finish
+fi
+record opt-agent-wss PASS "agent connected over wss with CA only under optional"
+
+SNAP_CODE=$(curl_ca_only -o "$SNAP_OPT" -w '%{http_code}' \
+  "https://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot?token=$SECRET&max_width=320&quality=60")
+SNAP_RC=$?
+MAGIC=$(od -An -tx1 -N3 "$SNAP_OPT" 2>/dev/null | tr -d ' \n')
+if [ "$SNAP_RC" -eq 0 ] && [ "$SNAP_CODE" = 200 ] && [ "$MAGIC" = ffd8ff ]; then
+  record opt-snapshot-ca-only PASS "CA-only snapshot JPEG ff d8 ff, $(stat -c%s "$SNAP_OPT") bytes"
+else
+  record opt-snapshot-ca-only FAIL "rc=$SNAP_RC HTTP=$SNAP_CODE magic=$MAGIC"
 fi
 
 stop_pid "$AGENT_PID"; AGENT_PID=""

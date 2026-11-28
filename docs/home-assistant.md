@@ -284,7 +284,9 @@ Home Assistant's Generic Camera and HLS player cannot present a client
 certificate. When the server sets `client_auth = "required"`, their requests are
 rejected at the TLS handshake. Use `client_auth = "none"` (CA alone verifies the
 server) or `"optional"` for HA-facing servers, or put a TLS-terminating proxy in
-front that supplies the client identity.
+front that supplies the client identity. `optional` accepts the certificate-less
+HA client, but a client that presents an invalid certificate (e.g. a foreign CA)
+is still rejected at the handshake.
 
 ### Manual Home Assistant checklist
 
@@ -321,4 +323,5 @@ front that supplies the client identity.
   separate `[mqtt].tls` switch (see [mqtt-tls.md](mqtt-tls.md)). Control-plane
   `client_auth = "required"` is incompatible with HA's Generic Camera/HLS
   player, which cannot send a client certificate; use `none`/`optional` or
-  terminate TLS elsewhere.
+  terminate TLS elsewhere. `optional` accepts the certificate-less HA client
+  but still rejects an invalid certificate.

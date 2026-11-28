@@ -241,9 +241,11 @@ HTTPS is opt-in. With `[tls].enabled = true`, the control plane serves HTTPS and
 agents use `wss://`; the same router, auth, WebSocket, HLS, and snapshot routes
 carry over. `cert` and `key` are required, and the server exits on a missing or
 invalid file rather than falling back to plaintext. Setting `client_ca` implies
-`client_auth = "required"` unless overridden; `optional` accepts clients with or
-without a certificate. Keep the token private either way, and use WireGuard or
-Tailscale for untrusted networks.
+`client_auth = "required"` unless overridden. `optional` accepts a client with
+no certificate or a CA-signed one, but a client that presents an invalid
+certificate (e.g. from a foreign CA) is still rejected at the handshake — only
+the *presence* of a certificate is optional, never its validity. Keep the token
+private either way, and use WireGuard or Tailscale for untrusted networks.
 
 ```sh
 screen-spy pki init-ca --name ca --dir ~/.config/screen-spy
@@ -444,7 +446,11 @@ it generates a CA/server/client PKI, proves CA-signed verification and foreign
 CA rejection, runs the server with `client_auth = "required"`, exercises CLI
 HTTPS health/agents/snapshot/media, a wss agent, HLS over HTTPS with mTLS, and
 plaintext H.264 + AAC RTSP, then repeats HLS with `client_auth = "none"` and a
-CA-only client, checking SIGTERM and orphan cleanup throughout.
+CA-only client, then runs `client_auth = "optional"` and proves a CA-only
+client and an mTLS client both fetch `/api/agents`, a foreign-CA client
+certificate is rejected at the handshake, a wrong token without a certificate
+still gets 401, and a CA-only snapshot succeeds, checking SIGTERM and orphan
+cleanup throughout.
 `scripts/onvif-e2e.sh` is the ONVIF gate: it starts the server with `[onvif]`
 and `[media]` enabled, answers a python3 WS-Discovery probe, and proves
 unauthenticated SOAP requests are rejected while authenticated `GetProfiles` /
@@ -494,7 +500,8 @@ RTSP URL ffprobe reads as exactly one H.264 and one AAC.
   advertise a reachable XAddr.
 - RTSP stays plaintext unless `[media].rtsps_bind` is set, and `client_auth =
   "required"` blocks HLS/Home Assistant clients that lack a client certificate.
-  Use `optional` or terminate TLS for those consumers.
+  Use `optional` — which accepts a certificate-less client but still rejects an
+  invalid certificate — or terminate TLS for those consumers.
 - RTSPS cannot be decoded by ffmpeg or Home Assistant (ffmpeg has no `rtsps`
   protocol); it is for VLC and other RTSP-over-TLS players.
 
