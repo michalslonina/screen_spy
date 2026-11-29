@@ -19,12 +19,32 @@ pub struct MediaDescription {
     pub aac_size_length: Option<u8>,
     /// `a=fmtp` AAC-hbr `indexlength` (bits of the AU-header index field), if given.
     pub aac_index_length: Option<u8>,
+    /// `a=fmtp` `config=<hex>` — the raw AudioSpecificConfig for an AAC track,
+    /// hex-decoded. This is the CONFIG access unit a packager needs before it can
+    /// turn raw AAC AUs into ADTS (and hence into MPEG-TS).
+    pub aac_config: Option<bytes::Bytes>,
     /// `a=control` value used to build the `SETUP` URL.
     pub control: Option<String>,
     /// Base64-encoded out-of-band parameter-set NALs from `a=fmtp`, in decode
     /// order: H.264 `sprop-parameter-sets=<sps>,<pps>`; H.265 `sprop-vps`,
     /// `sprop-sps`, `sprop-pps`. Empty when the encoder repeats them in-band.
     pub sprop_sets: Vec<String>,
+}
+
+/// Decode a lowercase/uppercase hex string into bytes. Returns `None` on an odd
+/// length or a non-hex character (a malformed `config=` is ignored, not fatal).
+fn hex_decode(s: &str) -> Option<bytes::Bytes> {
+    let s = s.trim();
+    if s.is_empty() || s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for chunk in s.as_bytes().chunks_exact(2) {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(bytes::Bytes::from(out))
 }
 
 /// A parsed SDP session description (only the media plane is retained).
@@ -53,6 +73,7 @@ impl Sdp {
                     clock_rate: None,
                     aac_size_length: None,
                     aac_index_length: None,
+                    aac_config: None,
                     control: None,
                     sprop_sets: Vec::new(),
                 });
@@ -75,6 +96,9 @@ impl Sdp {
                             current.aac_size_length = v.parse().ok();
                         } else if let Some(v) = param.strip_prefix("indexlength=") {
                             current.aac_index_length = v.parse().ok();
+                        } else if let Some(v) = param.strip_prefix("config=") {
+                            // AAC: hex-encoded AudioSpecificConfig.
+                            current.aac_config = hex_decode(v);
                         } else if let Some(v) = param.strip_prefix("sprop-parameter-sets=") {
                             // H.264: comma-separated base64 SPS,PPS (decode order).
                             current
@@ -122,6 +146,24 @@ impl Sdp {
     /// Resolve the `SETUP` URL for the first audio track, if the session has one.
     pub fn first_audio_control(&self, base_url: &str) -> Option<String> {
         self.first_control("audio", base_url)
+    }
+
+    /// The audio track's raw AudioSpecificConfig from the `a=fmtp` `config=<hex>`
+    /// parameter, hex-decoded, if the session announced one.
+    pub fn audio_config(&self) -> Option<bytes::Bytes> {
+        self.media
+            .iter()
+            .find(|m| m.media == "audio")
+            .and_then(|m| m.aac_config.clone())
+    }
+
+    /// The audio track's RTP clock rate from `a=rtpmap` (the AAC sample rate,
+    /// e.g. 48000), used to convert RTP timestamps to milliseconds.
+    pub fn audio_clock_rate(&self) -> Option<u32> {
+        self.media
+            .iter()
+            .find(|m| m.media == "audio")
+            .and_then(|m| m.clock_rate)
     }
 
     /// The AAC-hbr `(sizelength, indexlength)` from the audio track's `a=fmtp`,
@@ -206,6 +248,49 @@ a=control:trackID=2\r\n";
             "m=audio 0 RTP/AVP 97\r\na=fmtp:97 mode=AAC-hbr;sizelength=6;indexlength=2\r\n",
         );
         assert_eq!(custom.audio_aac_lengths(), (6, 2));
+    }
+
+    #[test]
+    fn parses_audio_specific_config_from_fmtp() {
+        let sdp = Sdp::parse(
+            "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+             m=audio 0 RTP/AVP 97\r\n\
+             a=rtpmap:97 MPEG4-GENERIC/48000/2\r\n\
+             a=fmtp:97 profile-level-id=1;mode=AAC-hbr;sizelength=13;\
+             indexlength=3;indexdeltalength=3;config=1190\r\n",
+        );
+        assert_eq!(sdp.audio_config().as_deref(), Some(&[0x11, 0x90][..]));
+        assert_eq!(sdp.audio_clock_rate(), Some(48_000));
+        assert_eq!(sdp.audio_aac_lengths(), (13, 3));
+        // Uppercase hex decodes identically.
+        let upper = Sdp::parse(
+            "m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/44100/2\r\n\
+             a=fmtp:97 mode=AAC-hbr;config=1210\r\n",
+        );
+        assert_eq!(upper.audio_config().as_deref(), Some(&[0x12, 0x10][..]));
+        assert_eq!(upper.audio_clock_rate(), Some(44_100));
+    }
+
+    #[test]
+    fn malformed_config_is_ignored_not_fatal() {
+        // Odd length and a non-hex digit both yield no config; the track still
+        // parses so SETUP can still be answered.
+        for value in ["119", "zz", ""] {
+            let text = format!(
+                "m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/48000/2\r\n\
+                 a=fmtp:97 mode=AAC-hbr;config={value}\r\n"
+            );
+            let sdp = Sdp::parse(&text);
+            assert_eq!(sdp.audio_config(), None, "config={value}");
+            assert!(sdp.has_aac_audio());
+        }
+    }
+
+    #[test]
+    fn sample_without_config_parameter_has_no_audio_config() {
+        let sdp = Sdp::parse(SAMPLE);
+        assert_eq!(sdp.audio_config(), None);
+        assert_eq!(sdp.audio_clock_rate(), Some(48_000));
     }
 
     #[test]

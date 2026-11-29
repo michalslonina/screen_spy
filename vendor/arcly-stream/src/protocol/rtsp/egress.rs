@@ -32,8 +32,8 @@ use crate::auth::{Credentials, EgressGate};
 use crate::bus::PlaybackRegistry;
 use crate::inbound::IngestContext;
 use crate::protocol::rtp::{
-    AacPacketizer, AccessUnit, DepacketizeError, H264Depacketizer, H265Depacketizer, RtpHeader,
-    RtpPacketizer,
+    AacDepacketizer, AacPacketizer, AccessUnit, DepacketizeError, H264Depacketizer,
+    H265Depacketizer, RtpHeader, RtpPacketizer,
 };
 use crate::{CodecId, MediaFrame, Result, StreamKey};
 
@@ -91,6 +91,142 @@ fn publish_config(
     cfg.flags |= crate::FrameFlags::CONFIG;
     session.publish_frame(cfg)?;
     Ok(())
+}
+
+/// Publish an AAC CONFIG frame carrying the raw AudioSpecificConfig from the
+/// publisher's SDP `config=` parameter. The bus caches it so MPEG-TS/HLS can
+/// ADTS-wrap the raw access units that follow (and RTSP players can be told an
+/// audio track exists).
+fn publish_audio_config(session: &crate::inbound::PublishSession, asc: bytes::Bytes) -> Result<()> {
+    let mut cfg = MediaFrame::new_audio(0, asc, CodecId::AAC);
+    cfg.flags |= crate::FrameFlags::CONFIG;
+    session.publish_frame(cfg)?;
+    Ok(())
+}
+
+/// The AAC parameters a publisher announced in its `ANNOUNCE` SDP.
+#[derive(Debug, Clone)]
+struct AacParams {
+    /// Raw AudioSpecificConfig from `a=fmtp config=`, when the SDP carried one.
+    config: Option<bytes::Bytes>,
+    /// RTP clock rate — the AAC sample rate (e.g. 48000).
+    clock_rate: u32,
+    /// AAC-hbr AU-header field widths from the SDP `fmtp`.
+    size_length: u8,
+    index_length: u8,
+}
+
+impl AacParams {
+    /// Extract the AAC parameters from an `ANNOUNCE` SDP, or `None` when the
+    /// publisher did not announce an AAC audio track.
+    fn from_sdp(sdp: &Sdp) -> Option<Self> {
+        if !sdp.has_aac_audio() {
+            return None;
+        }
+        let (size_length, index_length) = sdp.audio_aac_lengths();
+        Some(Self {
+            config: sdp.audio_config(),
+            clock_rate: sdp.audio_clock_rate().unwrap_or(48_000),
+            size_length,
+            index_length,
+        })
+    }
+}
+
+/// Per-session AAC ingest state: the depacketizer, the RTP-timestamp
+/// normalizer, and the negotiated interleaved channel (used on TCP transport).
+struct AacIngest {
+    channel: u8,
+    depack: AacDepacketizer,
+    clock: RtpClock,
+}
+
+impl AacIngest {
+    fn new(channel: u8, params: &AacParams) -> Self {
+        Self {
+            channel,
+            depack: AacDepacketizer::with_lengths(params.size_length, params.index_length),
+            clock: RtpClock::new(params.clock_rate),
+        }
+    }
+
+    /// Depacketize one RTP audio payload (reassembling fragments) and publish
+    /// every completed access unit.
+    fn push(
+        &mut self,
+        session: &crate::inbound::PublishSession,
+        payload: &[u8],
+        marker: bool,
+        timestamp: u32,
+        sequence: u16,
+    ) -> Result<()> {
+        let aus = match self
+            .depack
+            .push_packet(payload, marker, timestamp, sequence)
+        {
+            Ok(aus) => aus,
+            Err(e) => {
+                // A malformed audio payload must not take the video down.
+                debug!(?e, "rtsp ingest: AAC depacketize skip");
+                return Ok(());
+            }
+        };
+        if aus.is_empty() {
+            return Ok(());
+        }
+        let pts = self.clock.timestamp_ms(timestamp);
+        for au in aus {
+            session.publish_frame(MediaFrame::new_audio(pts, au, CodecId::AAC))?;
+        }
+        Ok(())
+    }
+}
+
+/// Converts RTP audio timestamps (in the SDP clock rate) into monotonic
+/// millisecond presentation timestamps.
+///
+/// RTP timestamps start at an arbitrary offset and wrap at 32 bits. This
+/// normalizes the first packet to 0 ms, unwraps the counter, and clamps the
+/// result so a reordered or duplicate packet can never move PTS backwards.
+struct RtpClock {
+    clock: u32,
+    started: bool,
+    last_raw: u32,
+    /// Samples elapsed since the first packet.
+    elapsed: u64,
+    last_ms: i64,
+}
+
+impl RtpClock {
+    fn new(clock: u32) -> Self {
+        Self {
+            clock: clock.max(1),
+            started: false,
+            last_raw: 0,
+            elapsed: 0,
+            last_ms: 0,
+        }
+    }
+
+    fn timestamp_ms(&mut self, raw: u32) -> i64 {
+        if !self.started {
+            self.started = true;
+            self.last_raw = raw;
+        } else {
+            // Signed wrapping difference: positive for forward progress
+            // (including a 32-bit wrap), negative for a reordered/duplicate packet.
+            let delta = raw.wrapping_sub(self.last_raw) as i32;
+            if delta >= 0 {
+                self.elapsed = self.elapsed.wrapping_add(delta as u64);
+                self.last_raw = raw;
+            }
+        }
+        let ms = (self.elapsed as u128 * 1000 / self.clock as u128) as i64;
+        if ms > self.last_ms {
+            self.last_ms = ms;
+        }
+        self.last_ms
+    }
 }
 
 /// Video depacketizer chosen from the publisher's announced codec. H.264 and
@@ -450,6 +586,10 @@ where
     // Out-of-band parameter sets from the ANNOUNCE SDP's `sprop-*` fields, used
     // to seed the decoder config (CONFIG frame) at RECORD.
     let mut announce_config: Option<bytes::Bytes> = None;
+    // AAC parameters (AudioSpecificConfig, clock rate, AU-header widths) from
+    // the ANNOUNCE SDP, used to seed the audio CONFIG frame and depacketize the
+    // publisher's RTP audio.
+    let mut announce_audio: Option<AacParams> = None;
     // The TCP peer: its IP is the UDP media destination when UDP is negotiated,
     // and the player address handed to the egress gate for token IP-binding.
     let peer = Some(peer_addr);
@@ -481,6 +621,7 @@ where
                     let sdp = Sdp::parse(&String::from_utf8_lossy(&body));
                     announce_codec = video_codec_from_sdp(&body);
                     announce_config = sdp.video_config_annexb();
+                    announce_audio = AacParams::from_sdp(&sdp);
                     sock.write_all(simple_ok(req.cseq, &session).as_bytes())
                         .await?;
                 }
@@ -512,15 +653,54 @@ where
                     if let Some(cfg) = &config {
                         publish_config(&sess, announce_codec, cfg.clone())?;
                     }
+                    // Seed the AAC decoder config from the ANNOUNCE SDP before
+                    // any audio AU flows; MPEG-TS then ADTS-wraps each raw AU.
+                    let audio_params = announce_audio.take();
+                    if let Some(params) = &audio_params {
+                        match &params.config {
+                            Some(asc) => publish_audio_config(&sess, asc.clone())?,
+                            None => warn!(
+                                stream = %k,
+                                "rtsp ingest: AAC announced without SDP config=; \
+                                 audio will be sent raw (no ADTS framing)"
+                            ),
+                        }
+                    }
+                    // The audio transport is only meaningful once the publisher
+                    // SETUP the audio track.
+                    let audio_tcp = if audio_setup {
+                        audio_params.clone()
+                    } else {
+                        None
+                    };
+                    let audio_udp_cfg = audio_udp.take().zip(audio_params);
                     match video_udp.take() {
                         Some(u) => {
-                            info!(stream = %k, codec = ?announce_codec, "rtsp ingest (RECORD/UDP) started");
-                            return record_udp(sock, sess, u, announce_codec, config, shutdown)
-                                .await;
+                            info!(stream = %k, codec = ?announce_codec, audio = audio_udp_cfg.is_some(), "rtsp ingest (RECORD/UDP) started");
+                            return record_udp(
+                                sock,
+                                sess,
+                                u,
+                                announce_codec,
+                                config,
+                                audio_udp_cfg,
+                                shutdown,
+                            )
+                            .await;
                         }
                         None => {
-                            info!(stream = %k, codec = ?announce_codec, "rtsp ingest (RECORD/TCP) started");
-                            return record(sock, sess, buf, announce_codec, config, shutdown).await;
+                            let audio = audio_tcp.map(|p| (audio_tcp_channel, p));
+                            info!(stream = %k, codec = ?announce_codec, audio = audio.is_some(), "rtsp ingest (RECORD/TCP) started");
+                            return record(
+                                sock,
+                                sess,
+                                buf,
+                                announce_codec,
+                                config,
+                                audio,
+                                shutdown,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -567,15 +747,21 @@ where
                 }
                 // The URI's track parameter selects video (0/absent) or audio (1).
                 let track = track_id_from_uri(&req.uri);
-                // Audio may only be SETUP when it was advertised, i.e. an AAC
-                // config is cached. Refuse it otherwise rather than serving an
-                // empty track.
+                // Audio may only be SETUP when it was advertised. A publisher
+                // (after ANNOUNCE) is offering what its own SDP announced, so
+                // accept based on that — the stream is not in the playback
+                // registry until RECORD. A player is served audio only when the
+                // stream has a cached AAC config; refuse it otherwise rather
+                // than serving an empty track.
                 if track == 1 {
-                    let advertised = key
-                        .as_ref()
-                        .and_then(|k| playback.get_stream(k).ok())
-                        .and_then(|h| aac_track(&h))
-                        .is_some();
+                    let advertised = if announce_key.is_some() {
+                        announce_audio.is_some()
+                    } else {
+                        key.as_ref()
+                            .and_then(|k| playback.get_stream(k).ok())
+                            .and_then(|h| aac_track(&h))
+                            .is_some()
+                    };
                     if !advertised {
                         sock.write_all(not_found(req.cseq).as_bytes()).await?;
                         continue;
@@ -617,6 +803,20 @@ where
                         let (first, _) = parse_interleaved(transport)
                             .or_else(|| parse_interleaved(default_pair))
                             .unwrap_or((RTP_CHANNEL, RTP_CHANNEL + 1));
+                        // The ingest demux keys on the interleaved channel, so the
+                        // two tracks must never share one. Refuse a collision
+                        // (461) rather than silently dropping whichever track the
+                        // demux does not reach.
+                        let collision = if track == 0 {
+                            first == audio_tcp_channel
+                        } else {
+                            first == video_tcp_channel
+                        };
+                        if collision {
+                            sock.write_all(unsupported_transport(req.cseq).as_bytes())
+                                .await?;
+                            continue;
+                        }
                         if track == 0 {
                             video_tcp_channel = first;
                         } else {
@@ -722,22 +922,33 @@ where
 }
 
 /// Ingest loop: read TCP-interleaved RTP from a publisher, depacketize channel-0
-/// H.264 into access units, and publish them until the publisher disconnects or
-/// `shutdown` fires. `carry` is any bytes already buffered after RECORD.
+/// video and (when negotiated) the audio channel into access units, and publish
+/// them until the publisher disconnects or `shutdown` fires. `carry` is any
+/// bytes already buffered after RECORD; `audio` is the negotiated interleaved
+/// channel plus the AAC parameters from the SDP.
 async fn record<S>(
     mut sock: S,
     session: crate::inbound::PublishSession,
     mut carry: Vec<u8>,
     codec: CodecId,
     config: Option<bytes::Bytes>,
+    audio: Option<(u8, AacParams)>,
     shutdown: CancellationToken,
 ) -> Result<()>
 where
     S: AsyncRead + Unpin + Send,
 {
     let mut depack = VideoDepack::new(codec);
+    let mut audio = audio.map(|(channel, params)| AacIngest::new(channel, &params));
     let mut fails = 0u32;
-    drain_record(&mut carry, &mut depack, &session, &mut fails, &config)?;
+    drain_record(
+        &mut carry,
+        &mut depack,
+        &session,
+        &mut fails,
+        &config,
+        &mut audio,
+    )?;
     let mut read = [0u8; 16 * 1024];
     loop {
         tokio::select! {
@@ -746,29 +957,55 @@ where
                 let n = n?;
                 if n == 0 { break; }
                 carry.extend_from_slice(&read[..n]);
-                drain_record(&mut carry, &mut depack, &session, &mut fails, &config)?;
+                drain_record(
+                    &mut carry,
+                    &mut depack,
+                    &session,
+                    &mut fails,
+                    &config,
+                    &mut audio,
+                )?;
             }
         }
     }
     session.finish().await
 }
 
-/// Ingest loop for **UDP** transport: each datagram on our RTP socket is one RTP
-/// packet — depacketize H.264 and publish. Ends on the publisher's RTSP control
-/// connection closing (TEARDOWN / EOF) or `shutdown`.
+/// Receive one datagram from the audio RTP socket, or pend forever when no audio
+/// transport was negotiated (so the `select!` branch simply never fires).
+async fn recv_audio(
+    media: &Option<UdpMedia>,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    match media {
+        Some(media) => media.rtp.recv_from(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Ingest loop for **UDP** transport: each datagram on our RTP sockets is one
+/// RTP packet — depacketize video and (when negotiated) audio and publish. Ends
+/// on the publisher's RTSP control connection closing (TEARDOWN / EOF) or
+/// `shutdown`.
 async fn record_udp<S>(
     mut sock: S,
     session: crate::inbound::PublishSession,
     udp: UdpMedia,
     codec: CodecId,
     config: Option<bytes::Bytes>,
+    audio: Option<(UdpMedia, AacParams)>,
     shutdown: CancellationToken,
 ) -> Result<()>
 where
     S: AsyncRead + Unpin + Send,
 {
     let mut depack = VideoDepack::new(codec);
+    let (audio_udp, mut audio_state) = match audio {
+        Some((udp, params)) => (Some(udp), Some(AacIngest::new(0, &params))),
+        None => (None, None),
+    };
     let mut dgram = vec![0u8; 64 * 1024];
+    let mut audio_dgram = vec![0u8; 64 * 1024];
     let mut ctl = [0u8; 4096];
     let mut fails = 0u32;
     loop {
@@ -796,6 +1033,20 @@ where
                             break;
                         }
                     }
+                }
+            }
+            r = recv_audio(&audio_udp, &mut audio_dgram), if audio_state.is_some() => {
+                let Ok((n, _from)) = r else { continue };
+                let Some(header) = RtpHeader::parse(&audio_dgram[..n]) else { continue };
+                let payload = &audio_dgram[header.payload_offset..n];
+                if let Some(state) = audio_state.as_mut() {
+                    state.push(
+                        &session,
+                        payload,
+                        header.marker,
+                        header.timestamp,
+                        header.sequence,
+                    )?;
                 }
             }
         }
@@ -862,7 +1113,12 @@ where
                     // Audio RTP clock is the sample rate (e.g. 48 kHz).
                     let timestamp =
                         (frame.pts.max(0) as u128 * info.sample_rate as u128 / 1000) as u32;
-                    audio_packetizer.packetize_into(raw, timestamp, &mut audio_pkts);
+                    if let Err(e) =
+                        audio_packetizer.try_packetize_into(raw, timestamp, &mut audio_pkts)
+                    {
+                        warn!(?e, "rtsp egress: AAC access unit dropped (UDP)");
+                        continue;
+                    }
                     for pkt in audio_pkts.iter() {
                         if media.rtp.send_to(pkt, media.client_rtp).await.is_err() {
                             return Ok(());
@@ -879,13 +1135,15 @@ where
 }
 
 /// Consume whole interleaved frames from `buf`, depacketizing channel-0 video
-/// RTP into access units and publishing them. Leaves any partial frame in `buf`.
+/// RTP and (when negotiated) the audio channel into access units and publishing
+/// them. Leaves any partial frame in `buf`.
 fn drain_record(
     buf: &mut Vec<u8>,
     depack: &mut VideoDepack,
     session: &crate::inbound::PublishSession,
     fails: &mut u32,
     config: &Option<bytes::Bytes>,
+    audio: &mut Option<AacIngest>,
 ) -> Result<()> {
     // Desync guard: interleaved data must begin with `$`. Anything else means
     // the peer isn't speaking TCP-interleaved RTP (e.g. it negotiated UDP but
@@ -900,7 +1158,24 @@ fn drain_record(
     let mut consumed = 0;
     while let Some((frame, len)) = InterleavedFrame::parse(&buf[consumed..]) {
         consumed += len;
-        // Even channel = RTP media, odd = RTCP (ignored). Video on channel 0.
+        // Demux by the negotiated interleaved channel: audio on its SETUP
+        // channel (2 by default), video on channel 0. Every other channel
+        // (including the odd RTCP channels) is ignored.
+        if let Some(audio) = audio.as_mut() {
+            if frame.channel == audio.channel {
+                if let Some(header) = RtpHeader::parse(frame.payload) {
+                    let payload = &frame.payload[header.payload_offset..];
+                    audio.push(
+                        session,
+                        payload,
+                        header.marker,
+                        header.timestamp,
+                        header.sequence,
+                    )?;
+                }
+                continue;
+            }
+        }
         if frame.channel != 0 {
             continue;
         }
@@ -1073,9 +1348,13 @@ where
     }
     // Audio RTP timestamp is in the sample clock (e.g. 48 kHz), not 90 kHz.
     let timestamp = (frame.pts.max(0) as u128 * audio.clock as u128 / 1000) as u32;
-    audio
+    if let Err(e) = audio
         .packetizer
-        .packetize_into(raw, timestamp, &mut audio.pkts);
+        .try_packetize_into(raw, timestamp, &mut audio.pkts)
+    {
+        warn!(?e, "rtsp egress: AAC access unit dropped (TCP)");
+        return Ok(());
+    }
     wbuf.clear();
     for pkt in audio.pkts.iter() {
         frame_interleaved(audio.channel, pkt, wbuf);
@@ -1617,6 +1896,237 @@ mod tests {
             "plaintext RTSP reached the RTSPS handler"
         );
 
+        shutdown.cancel();
+        let _ = task.await;
+    }
+
+    #[test]
+    fn rtp_clock_normalizes_unwraps_and_stays_monotonic() {
+        // The first timestamp becomes 0 ms; later ones advance by the sample
+        // delta converted at the SDP clock rate.
+        let mut c = RtpClock::new(48_000);
+        assert_eq!(c.timestamp_ms(5000), 0, "first packet is the origin");
+        assert_eq!(c.timestamp_ms(5000 + 48), 1);
+        assert_eq!(c.timestamp_ms(5000 + 960), 20);
+
+        // 32-bit wrap: a forward step across u32::MAX is still +48 samples.
+        let mut w = RtpClock::new(48_000);
+        assert_eq!(w.timestamp_ms(u32::MAX - 23), 0);
+        assert_eq!(
+            w.timestamp_ms(24),
+            1,
+            "elapsed = 48 samples across the wrap"
+        );
+
+        // A reordered/duplicate packet never moves PTS backwards.
+        let mut m = RtpClock::new(1000);
+        assert_eq!(m.timestamp_ms(0), 0);
+        assert_eq!(m.timestamp_ms(1000), 1000);
+        assert_eq!(m.timestamp_ms(500), 1000, "backwards packet clamps");
+        assert_eq!(m.timestamp_ms(2000), 2000);
+    }
+
+    #[test]
+    fn aac_params_extracted_from_announce_sdp() {
+        let sdp = Sdp::parse(
+            "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+             m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/44100/2\r\n\
+             a=fmtp:97 mode=AAC-hbr;sizelength=13;indexlength=3;config=1210\r\n",
+        );
+        let params = AacParams::from_sdp(&sdp).expect("AAC track announced");
+        assert_eq!(params.clock_rate, 44_100);
+        assert_eq!(params.size_length, 13);
+        assert_eq!(params.index_length, 3);
+        assert_eq!(params.config.as_deref(), Some(&[0x12, 0x10][..]));
+
+        // A video-only ANNOUNCE advertises no audio.
+        let video = Sdp::parse("m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n");
+        assert!(AacParams::from_sdp(&video).is_none());
+    }
+
+    /// An ungated RTSP server over a live `live/cam` stream with **no** cached
+    /// AAC config (so the player path has no audio track to serve).
+    async fn plain_rtsp_server() -> (
+        SocketAddr,
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<crate::Result<()>>,
+    ) {
+        let engine = crate::Engine::builder()
+            .application(crate::AppSpec::new("live").gop_cache(8))
+            .build();
+        crate::PublishRegistry::start_publish(
+            engine.as_ref(),
+            &crate::StreamKey::new("live", "cam"),
+        )
+        .await
+        .unwrap();
+
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = probe.local_addr().unwrap();
+        drop(probe);
+
+        let rtsp = RtspServer::new(
+            engine.clone(),
+            crate::inbound::IngestContext::new(engine.clone()),
+            bind,
+        );
+        let shutdown = CancellationToken::new();
+        let run_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move { rtsp.run(run_shutdown).await });
+        let mut up = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(bind).await.is_ok() {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(up, "rtsp listener did not bind");
+        (bind, shutdown, task)
+    }
+
+    #[tokio::test]
+    async fn publisher_audio_setup_accepted_from_announce_sdp() {
+        let (bind, shutdown, task) = plain_rtsp_server().await;
+        let sdp = "v=0\r\n\
+                   m=video 0 RTP/AVP 96\r\n\
+                   a=rtpmap:96 H264/90000\r\n\
+                   a=control:trackID=0\r\n\
+                   m=audio 0 RTP/AVP 97\r\n\
+                   a=rtpmap:97 MPEG4-GENERIC/48000/2\r\n\
+                   a=fmtp:97 mode=AAC-hbr;sizelength=13;indexlength=3;config=1190\r\n\
+                   a=control:trackID=1\r\n";
+        let announce = format!(
+            "ANNOUNCE rtsp://127.0.0.1/live/cam RTSP/1.0\r\n\
+             CSeq: 1\r\nContent-Length: {}\r\n\r\n{}",
+            sdp.len(),
+            sdp
+        );
+        let responses = rtsp_conversation(
+            bind,
+            &[
+                announce.as_str(),
+                "SETUP rtsp://127.0.0.1/live/cam/trackID=1 RTSP/1.0\r\n\
+                 CSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3;mode=record\r\n\r\n",
+            ],
+        )
+        .await;
+        assert!(
+            responses[0].starts_with("RTSP/1.0 200"),
+            "ANNOUNCE failed: {}",
+            responses[0]
+        );
+        assert!(
+            responses[1].starts_with("RTSP/1.0 200"),
+            "publisher audio SETUP must be accepted from the announced SDP: {}",
+            responses[1]
+        );
+        shutdown.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn publisher_audio_setup_refused_when_sdp_announces_no_audio() {
+        let (bind, shutdown, task) = plain_rtsp_server().await;
+        let sdp = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+                   a=control:trackID=0\r\n";
+        let announce = format!(
+            "ANNOUNCE rtsp://127.0.0.1/live/cam RTSP/1.0\r\n\
+             CSeq: 1\r\nContent-Length: {}\r\n\r\n{}",
+            sdp.len(),
+            sdp
+        );
+        let responses = rtsp_conversation(
+            bind,
+            &[
+                announce.as_str(),
+                "SETUP rtsp://127.0.0.1/live/cam/trackID=1 RTSP/1.0\r\n\
+                 CSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3;mode=record\r\n\r\n",
+            ],
+        )
+        .await;
+        assert!(responses[0].starts_with("RTSP/1.0 200"));
+        assert!(
+            responses[1].starts_with("RTSP/1.0 404"),
+            "audio SETUP without an announced audio track must be 404: {}",
+            responses[1]
+        );
+        shutdown.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn publisher_audio_setup_on_video_interleaved_channel_is_refused() {
+        let (bind, shutdown, task) = plain_rtsp_server().await;
+        let sdp = "v=0\r\n\
+                   m=video 0 RTP/AVP 96\r\n\
+                   a=rtpmap:96 H264/90000\r\n\
+                   a=control:trackID=0\r\n\
+                   m=audio 0 RTP/AVP 97\r\n\
+                   a=rtpmap:97 MPEG4-GENERIC/48000/2\r\n\
+                   a=fmtp:97 mode=AAC-hbr;sizelength=13;indexlength=3;config=1190\r\n\
+                   a=control:trackID=1\r\n";
+        let announce = format!(
+            "ANNOUNCE rtsp://127.0.0.1/live/cam RTSP/1.0\r\n\
+             CSeq: 1\r\nContent-Length: {}\r\n\r\n{}",
+            sdp.len(),
+            sdp
+        );
+        let responses = rtsp_conversation(
+            bind,
+            &[
+                announce.as_str(),
+                "SETUP rtsp://127.0.0.1/live/cam/trackID=0 RTSP/1.0\r\n\
+                 CSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1;mode=record\r\n\r\n",
+                // Audio reusing the video channel would be silently swallowed by
+                // the demux, so it must be refused with 461.
+                "SETUP rtsp://127.0.0.1/live/cam/trackID=1 RTSP/1.0\r\n\
+                 CSeq: 3\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1;mode=record\r\n\r\n",
+                // A distinct channel is accepted.
+                "SETUP rtsp://127.0.0.1/live/cam/trackID=1 RTSP/1.0\r\n\
+                 CSeq: 4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3;mode=record\r\n\r\n",
+            ],
+        )
+        .await;
+        assert!(responses[0].starts_with("RTSP/1.0 200"), "{}", responses[0]);
+        assert!(
+            responses[1].starts_with("RTSP/1.0 200"),
+            "video SETUP must succeed: {}",
+            responses[1]
+        );
+        assert!(
+            responses[2].starts_with("RTSP/1.0 461"),
+            "audio SETUP on the video interleaved channel must be 461: {}",
+            responses[2]
+        );
+        assert!(
+            responses[3].starts_with("RTSP/1.0 200"),
+            "audio SETUP on a distinct channel must succeed: {}",
+            responses[3]
+        );
+        shutdown.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn player_audio_setup_without_cached_aac_config_is_404() {
+        let (bind, shutdown, task) = plain_rtsp_server().await;
+        // Audio track (streamid=1): refused, because no AAC config is cached.
+        let audio = rtsp_exchange(
+            bind,
+            "SETUP rtsp://127.0.0.1/live/cam/streamid=1 RTSP/1.0\r\n\
+             CSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n",
+        )
+        .await;
+        assert!(audio.starts_with("RTSP/1.0 404"), "unexpected: {audio}");
+        // Video track still sets up normally.
+        let video = rtsp_exchange(
+            bind,
+            "SETUP rtsp://127.0.0.1/live/cam/streamid=0 RTSP/1.0\r\n\
+             CSeq: 3\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n",
+        )
+        .await;
+        assert!(video.starts_with("RTSP/1.0 200"), "unexpected: {video}");
         shutdown.cancel();
         let _ = task.await;
     }
