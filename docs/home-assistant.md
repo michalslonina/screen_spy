@@ -11,20 +11,23 @@ by the media plane over HLS and RTSP; see [Cameras](#cameras).
 
 ## Add-on (server on Home Assistant OS)
 
-`home-assistant-addon/` is a Supervisor add-on that runs `screen-spy-server`
-on the Home Assistant host. Add `https://github.com/michalslonina/screen_spy`
-as an add-on repository and install **Screen Spy**. Images are published for
-`amd64` and `aarch64` (`ghcr.io/michalslonina/screen-spy-addon-{arch}`) by
-`.github/workflows/addon.yml`; the server is compiled inside the add-on image,
-because the release binaries link against Ubuntu 24.04's glibc (2.39) and the
-add-on base image is Debian 12 (2.36).
+The Supervisor add-on runs `screen-spy-server` on the Home Assistant host. It
+lives in its own repository, because Supervisor fetches add-on repositories
+anonymously:
 
-Distribution needs anonymous access. A private repository cannot be added by
-URL — copy `home-assistant-addon/` into `/addons/screen_spy/` and install it
-locally instead — and the GHCR packages must be set to public, because
-Supervisor pulls them without credentials. The image tag is the `version` in
-`config.yaml`, so bump it on every release; `addon.yml` fails the tag build if
-the two disagree.
+1. Settings → Add-ons → Add-on Store → ⋮ → Repositories, add
+   `https://github.com/michalslonina/screen_spy-homeassistant-addon`.
+2. Install **Screen Spy**.
+
+This repository holds the image build (`home-assistant-addon/Dockerfile` and
+`run.sh`); `.github/workflows/addon.yml` publishes
+`ghcr.io/michalslonina/screen-spy-addon-{amd64,aarch64}`. The server is
+compiled inside the add-on image, because the release binaries link against
+Ubuntu 24.04's glibc (2.39) and the add-on base image is Debian 12 (2.36).
+
+The image tag is the `version` in the add-on repository's
+`screen_spy/config.yaml`; bump it there on every release. `addon.yml` fails the
+tag build when the tag and that version disagree.
 
 What the add-on does that a manual install does not:
 
