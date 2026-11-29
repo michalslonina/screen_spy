@@ -99,3 +99,12 @@ All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`,
    features) and `tokio-rustls = "0.26"` for the TLS listeners, plus `rcgen`
    as a dev-dependency so the fork's own unit tests can mint a self-signed
    certificate and exercise a real TLS handshake.
+
+8. `tests/all.rs` + `Cargo.toml`: upstream's three integration targets
+   (`integration`, `parser_panic_sweep`, `smoke`) are folded into one
+   `[[test]]` executable, each suite a module in `tests/all.rs`. They only use
+   absolute `arcly_stream::` imports, so module scope changes nothing. Three
+   targets linked the all-features library three times, which was the peak
+   memory of the workspace test build. `[lib] doctest = false` likewise drops
+   ~30 doc-example compile+link steps; the workspace's own crates already set
+   it.

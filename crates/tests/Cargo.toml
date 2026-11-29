@@ -14,6 +14,13 @@ name = "screen-spy-tests"
 path = "src/main.rs"
 test = false
 
+# Test-support binary the MQTT gates run; it has no unit tests, so `cargo test`
+# must not build a harness copy of it.
+[[bin]]
+name = "mqtt-broker"
+path = "src/bin/mqtt-broker.rs"
+test = false
+
 # `cargo test --workspace` builds and runs this single test executable.
 [[test]]
 name = "all"

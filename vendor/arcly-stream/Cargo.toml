@@ -154,6 +154,10 @@ webrtc = [
 [lib]
 name = "arcly_stream"
 path = "src/lib.rs"
+# Doc examples are not run: each doctest is its own compile+link, and the
+# workspace's own crates already set `doctest = false`, so the workspace test
+# run is one integration executable plus this library's unit tests.
+doctest = false
 
 [[example]]
 name = "cluster_relay"
@@ -164,17 +168,12 @@ required-features = ["cluster"]
 name = "network_relay"
 path = "examples/network_relay.rs"
 
+# One test executable for the fork: the integration, parser-sweep and smoke
+# suites live as modules in `tests/all.rs`. Separate targets meant one link of
+# the all-features library each, which dominated the test build's peak memory.
 [[test]]
-name = "integration"
-path = "tests/integration.rs"
-
-[[test]]
-name = "parser_panic_sweep"
-path = "tests/parser_panic_sweep.rs"
-
-[[test]]
-name = "smoke"
-path = "tests/smoke.rs"
+name = "all"
+path = "tests/all.rs"
 
 [[bench]]
 name = "fanout"
