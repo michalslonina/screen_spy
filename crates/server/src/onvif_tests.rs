@@ -295,6 +295,49 @@ async fn onvif_unknown_profile_is_a_soap_fault_async() {
     assert!(body_text(&body).contains("<env:Fault>"));
 }
 
+#[cfg_attr(test, test)]
+fn onvif_snapshot_uri_carries_a_scoped_token_not_the_master() {
+    block_on(onvif_snapshot_uri_carries_a_scoped_token_not_the_master_async());
+}
+
+async fn onvif_snapshot_uri_carries_a_scoped_token_not_the_master_async() {
+    let (addr, hub) = start_server("secret").await;
+    fake_agent(&hub, "cam");
+    let basic = format!("Basic {}", BASE64.encode("cam:secret"));
+    let get_snapshot = soap_envelope(
+        "<trt:GetSnapshotUri xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\">\
+         <trt:ProfileToken>cam</trt:ProfileToken></trt:GetSnapshotUri>",
+    );
+    let (code, body) = post(addr, "/onvif/media_service", &get_snapshot, Some(&basic)).await;
+    assert_eq!(code, 200, "{}", body_text(&body));
+    let text = body_text(&body);
+    assert!(text.contains("<trt:GetSnapshotUriResponse>"), "{text}");
+
+    let uri = text
+        .find("<tt:Uri>")
+        .and_then(|start| {
+            let rest = &text[start + "<tt:Uri>".len()..];
+            rest.find("</tt:Uri>").map(|end| &rest[..end])
+        })
+        .unwrap_or_else(|| panic!("missing <tt:Uri> in {text}"));
+    assert!(
+        uri.starts_with("/api/agents/cam/snapshot?token="),
+        "unexpected snapshot URI: {uri}"
+    );
+    assert!(
+        !uri.contains("secret"),
+        "master token leaked into snapshot URI: {uri}"
+    );
+    let token = uri.rsplit_once("token=").expect("snapshot token").1;
+    assert!(
+        screen_spy_media::verify_playback_token("secret", "cam", token),
+        "snapshot token must be cam's playback token: {token}"
+    );
+    assert!(!screen_spy_media::verify_playback_token(
+        "secret", "other", token
+    ));
+}
+
 #[cfg(feature = "test-support")]
 pub(crate) fn cases() -> Vec<(&'static str, fn())> {
     vec![
@@ -317,6 +360,10 @@ pub(crate) fn cases() -> Vec<(&'static str, fn())> {
         (
             "onvif_unknown_profile_is_a_soap_fault",
             onvif_unknown_profile_is_a_soap_fault,
+        ),
+        (
+            "onvif_snapshot_uri_carries_a_scoped_token_not_the_master",
+            onvif_snapshot_uri_carries_a_scoped_token_not_the_master,
         ),
     ]
 }

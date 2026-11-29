@@ -76,6 +76,12 @@ the Basic challenge and no SDP.
   `GetStreamUri` therefore stays plaintext `rtsp://` even when `rtsps_bind` is
   set, so ffmpeg consumers keep working. It carries the signed, agent-scoped
   playback token, never the master server token.
+- Every viewer-facing URL follows that same rule: `hls_url` embeds the signed,
+  agent-scoped playback token in its path (media players cannot send an
+  `Authorization` header), `snapshot_url` and ONVIF `GetSnapshotUri` carry it
+  as `?token=`, and `rtsp_url` embeds it as Basic userinfo. The HLS and
+  snapshot routes reject the master token, a publish token, and another
+  agent's playback token; only that agent's own playback token is accepted.
 - VLC and other RTSP-over-TLS players can open the `rtsps://` URL above.
 
 ## Validation

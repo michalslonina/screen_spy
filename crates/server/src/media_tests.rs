@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use screen_spy_media::MediaConfig;
+use screen_spy_media::{mint_playback_token, mint_publish_token, MediaConfig};
 use screen_spy_proto::{AgentMsg, Capabilities, Command, ServerMsg, VERSION};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -344,26 +344,59 @@ fn hls_route_enforces_token_and_strict_filenames() {
 
 async fn hls_route_enforces_token_and_strict_filenames_async() {
     let addr = start_server("secret").await;
+    let playback = mint_playback_token("secret", "cam", 0, 0);
+    let publish = mint_publish_token("secret", "cam", 9_999_999_999);
+    let other = mint_playback_token("secret", "other", 0, 0);
 
-    // Wrong token is rejected before any path handling.
-    let (code, _) = get(addr, "/media/hls/cam/wrong/index.m3u8").await;
-    assert_eq!(code, 401);
+    // An empty token segment never reaches the handler (the route does not
+    // match), so it must not serve either.
+    let (code, _) = get(addr, "/media/hls/cam//index.m3u8").await;
+    assert!(
+        code == 401 || code == 404,
+        "empty token must be rejected, got {code}"
+    );
 
-    // Valid token, valid filename, but no plane: the file simply does not exist.
-    let (code, _) = get(addr, "/media/hls/cam/secret/index.m3u8").await;
+    // The master token, a publish token, another agent's playback token, and a
+    // random wrong token are all rejected.
+    for token in ["secret", &publish, &other, "wrong"] {
+        let (code, _) = get(addr, &format!("/media/hls/cam/{token}/index.m3u8")).await;
+        assert_eq!(code, 401, "token {token:?} must be rejected");
+    }
+
+    // The correct agent's playback token passes auth; with no media plane the
+    // file simply does not exist.
+    let (code, _) = get(addr, &format!("/media/hls/cam/{playback}/index.m3u8")).await;
     assert_eq!(code, 404);
 
     // Leading-dot agent id is never a legal path component.
-    let (code, _) = get(addr, "/media/hls/.hidden/secret/index.m3u8").await;
+    let (code, _) = get(addr, &format!("/media/hls/.hidden/{playback}/index.m3u8")).await;
     assert_eq!(code, 400);
 
     // Encoded traversal in the filename is rejected, not resolved.
-    let (code, _) = get(addr, "/media/hls/cam/secret/..%2Fetc%2Fpasswd").await;
+    let (code, _) = get(
+        addr,
+        &format!("/media/hls/cam/{playback}/..%2Fetc%2Fpasswd"),
+    )
+    .await;
     assert_eq!(code, 400);
 
     // Only the packager's exact names are served.
-    let (code, _) = get(addr, "/media/hls/cam/secret/init.mp4").await;
+    let (code, _) = get(addr, &format!("/media/hls/cam/{playback}/init.mp4")).await;
     assert_eq!(code, 400);
+
+    // A viewer token is not a control-plane credential: this agent's playback
+    // token must not authenticate the admin API, and neither may another
+    // agent's.
+    for path in [
+        format!("/api/agents?token={playback}"),
+        format!("/api/agents/cam/media?token={playback}"),
+        format!("/api/agents/cam/snapshot?token={other}"),
+    ] {
+        let (code, _) = get(addr, &path).await;
+        assert_eq!(code, 401, "playback token must not authenticate {path}");
+    }
+    let (code, _) = get(addr, "/api/agents?token=secret").await;
+    assert_eq!(code, 200, "the master token must still authenticate /api");
 }
 
 #[cfg(feature = "test-support")]

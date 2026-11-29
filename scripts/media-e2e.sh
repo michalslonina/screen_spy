@@ -336,12 +336,39 @@ fi
 SEGS=$(find "$HLS_DIR/live/$AGENT" -maxdepth 1 -type f -name 'seg*.ts' | wc -l)
 record rtmp-to-hls PASS "$SEGS segments under live/$AGENT"
 
-# Playlist through the authenticated HTTP route (server shared token; the
-# minted token is only for RTMP publish).
+# The HLS route now requires the agent's scoped playback token. Mint one for
+# each agent and prove the reject list end to end.
+capture "mint playback token (A)" "$BIN" --config "$CFG" --mint-playback-token "$AGENT"
+[ -n "$CAPTURE_OUT" ] || abort_control "server printed no playback token for $AGENT"
+PLAYBACK_A=$CAPTURE_OUT
+capture "mint playback token (B)" "$BIN" --config "$CFG" --mint-playback-token "$AGENT_B"
+[ -n "$CAPTURE_OUT" ] || abort_control "server printed no playback token for $AGENT_B"
+PLAYBACK_B=$CAPTURE_OUT
+
+check_hls_rejected() {
+  local label=$1 token=$2
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$token/index.m3u8")
+  if [ "$code" = 401 ] || [ "$code" = 404 ]; then
+    record "hls-$label" PASS "rejected ($code)"
+  else
+    record "hls-$label" FAIL "expected 401/404, got $code"
+  fi
+}
+
+# Known-negative controls: no token, the master token, a publish token, and
+# another agent's playback token must all be rejected.
+check_hls_rejected unauthenticated ""
+check_hls_rejected master-token "$SECRET"
+check_hls_rejected publish-token "$TOKEN"
+check_hls_rejected other-agent "$PLAYBACK_B"
+
+# Playlist through the authenticated route with the valid playback token.
 ROUTE_CODE=$(curl -s -o "$ROUTE_PLAYLIST" -w '%{http_code}' \
-  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$SECRET/index.m3u8")
+  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$PLAYBACK_A/index.m3u8")
 if [ "$ROUTE_CODE" = 200 ] && head -n 1 "$ROUTE_PLAYLIST" | grep -q '^#EXTM3U'; then
-  record hls-route PASS "HTTP 200, authenticated playlist"
+  record hls-route PASS "HTTP 200, playback-token playlist"
 else
   record hls-route FAIL "HTTP $ROUTE_CODE or playlist body invalid"
 fi
@@ -350,11 +377,44 @@ fi
 SEG=$(find "$HLS_DIR/live/$AGENT" -maxdepth 1 -type f -name 'seg*.ts' | sort | tail -n 1)
 SEG_NAME=$(basename "$SEG")
 SEG_CODE=$(curl -s -o "$TMP/route-segment.ts" -w '%{http_code}' \
-  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$SECRET/$SEG_NAME")
+  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$PLAYBACK_A/$SEG_NAME")
 if [ "$SEG_CODE" = 200 ] && cmp -s "$SEG" "$TMP/route-segment.ts"; then
   record hls-segment PASS "$SEG_NAME matches disk"
 else
   record hls-segment FAIL "HTTP $SEG_CODE for $SEG_NAME"
+fi
+
+# The snapshot route's viewer-facing `?token=` takes the same scoped playback
+# token and rejects the master token, a publish token, and another agent's
+# token. This gate has no connected agent, so a valid token is accepted by the
+# auth gate and then fails offline rather than 401ing.
+SNAP_NONE=$(curl -s -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot")
+[ "$SNAP_NONE" = 401 ] \
+  && record snapshot-unauthenticated PASS "rejected (401)" \
+  || record snapshot-unauthenticated FAIL "expected 401, got $SNAP_NONE"
+
+check_snapshot_rejected() {
+  local label=$1 token=$2
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot?token=$token")
+  if [ "$code" = 401 ]; then
+    record "snapshot-$label" PASS "rejected (401)"
+  else
+    record "snapshot-$label" FAIL "expected 401, got $code"
+  fi
+}
+check_snapshot_rejected master-token "$SECRET"
+check_snapshot_rejected publish-token "$TOKEN"
+check_snapshot_rejected other-agent "$PLAYBACK_B"
+
+SNAP_OK=$(curl -s -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot?token=$PLAYBACK_A")
+if [ "$SNAP_OK" != 401 ]; then
+  record snapshot-playback-token PASS "accepted by auth (HTTP $SNAP_OK)"
+else
+  record snapshot-playback-token FAIL "valid playback token was rejected (401)"
 fi
 
 capture "hls ffprobe streams" timeout 15 \
@@ -576,8 +636,22 @@ print("ok" if ok else "bad")
   [ "$INFO_OK" = ok ] \
     && record media-info PASS "hls_audio=true rtsp_audio=true" \
     || record media-info FAIL "unexpected JSON: $CAPTURE_OUT"
+
+  # The HLS and snapshot URLs returned to a viewer also carry the scoped token,
+  # never the master secret.
+  INFO_HLS=$(json_field "$CAPTURE_OUT" hls_url)
+  INFO_SNAP=$(json_field "$CAPTURE_OUT" snapshot_url)
+  if printf '%s' "$INFO_HLS" | grep -q '/media/hls/' \
+     && ! printf '%s' "$INFO_HLS" | grep -qF "$SECRET" \
+     && printf '%s' "$INFO_SNAP" | grep -q 'snapshot?token=' \
+     && ! printf '%s' "$INFO_SNAP" | grep -qF "$SECRET"; then
+    record media-urls-no-secret PASS "hls_url and snapshot_url carry scoped tokens"
+  else
+    record media-urls-no-secret FAIL "hls=[$INFO_HLS] snapshot=[$INFO_SNAP]"
+  fi
 else
   record media-info FAIL "GET /api/agents/$AGENT/media failed"
+  record media-urls-no-secret FAIL "GET /api/agents/$AGENT/media failed"
 fi
 
 # ─────────────────────────── resources (informational) ──────────────────────

@@ -573,17 +573,37 @@ async fn snapshot_endpoint_returns_jpeg_bytes_async() {
 
     wait_for_agents(&hub, &["snap-agent"]).await;
 
+    let playback = screen_spy_media::mint_playback_token("secret", "snap-agent", 0, 0);
+    let publish = screen_spy_media::mint_publish_token("secret", "snap-agent", 9_999_999_999);
+    let other = screen_spy_media::mint_playback_token("secret", "other", 0, 0);
+
     // Unauthenticated requests never reach the agent.
     let (code, _) = http(addr, "GET", "/api/agents/snap-agent/snapshot", None, None).await;
     assert_eq!(code, 401);
     assert!(cmd_rx.try_recv().is_err());
 
-    // Explicit parameters reach the agent; the response is raw JPEG bytes.
+    // The master token, a publish token, and another agent's playback token in
+    // the viewer-facing `?token=` position are all rejected.
+    for token in ["secret", &publish, &other, "wrong"] {
+        let (code, _) = http(
+            addr,
+            "GET",
+            &format!("/api/agents/snap-agent/snapshot?token={token}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(code, 401, "token {token:?} must be rejected");
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    // The admin path (Authorization: Bearer <master>) still works, with explicit
+    // parameters reaching the agent; the response is raw JPEG bytes.
     let (code, head, body) = http_full(
         addr,
         "GET",
-        "/api/agents/snap-agent/snapshot?token=secret&max_width=1024&quality=70",
-        None,
+        "/api/agents/snap-agent/snapshot?max_width=1024&quality=70",
+        Some("secret"),
         None,
     )
     .await;
@@ -600,12 +620,13 @@ async fn snapshot_endpoint_returns_jpeg_bytes_async() {
         other => panic!("expected Screenshot, got {other:?}"),
     }
 
-    // Missing or unparsable parameters fall back to agent defaults.
+    // The viewer-facing `?token=<playback>` path works too, and missing or
+    // unparsable parameters fall back to agent defaults.
     for query in [
-        "/api/agents/snap-agent/snapshot?token=secret",
-        "/api/agents/snap-agent/snapshot?token=secret&max_width=abc&quality=999",
+        format!("/api/agents/snap-agent/snapshot?token={playback}"),
+        format!("/api/agents/snap-agent/snapshot?token={playback}&max_width=abc&quality=999"),
     ] {
-        let (code, _) = http(addr, "GET", query, None, None).await;
+        let (code, _) = http(addr, "GET", &query, None, None).await;
         assert_eq!(code, 200, "snapshot request failed for {query}");
         match cmd_rx.recv().await {
             Some(Command::Screenshot { max_width, quality }) => {
@@ -636,6 +657,71 @@ async fn snapshot_endpoint_returns_jpeg_bytes_async() {
         }
         other => panic!("expected Screenshot, got {other:?}"),
     }
+
+    agent.abort();
+}
+
+#[cfg_attr(test, test)]
+fn rest_agent_status_contains_no_master_token() {
+    block_on(rest_agent_status_contains_no_master_token_async());
+}
+
+async fn rest_agent_status_contains_no_master_token_async() {
+    let (addr, hub) = start_server("master-token-xyz").await;
+
+    // Register a real agent and report a media-active status, then assert the
+    // REST agent-status payload never echoes the master token or a viewer URL.
+    let agent = tokio::spawn(async move {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/agent"))
+            .await
+            .unwrap();
+        send_json(&mut ws, &hello("status-agent", "master-token-xyz")).await;
+        assert!(matches!(
+            next_server(&mut ws).await,
+            Some(ServerMsg::Welcome { .. })
+        ));
+        let mut st = AgentStatus {
+            agent_id: "status-agent".into(),
+            hostname: "status-agent".into(),
+            os: "test".into(),
+            version: VERSION.into(),
+            ..Default::default()
+        };
+        st.media = Some(screen_spy_proto::MediaStatus {
+            active: true,
+            ..Default::default()
+        });
+        send_json(&mut ws, &AgentMsg::Status { status: st }).await;
+        while let Some(message) = next_msg(&mut ws).await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    wait_for_agents(&hub, &["status-agent"]).await;
+    // Give the status message a beat to land so `media` is present below.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (code, body) = http(addr, "GET", "/api/agents", Some("master-token-xyz"), None).await;
+    assert_eq!(code, 200);
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        !text.contains("master-token-xyz"),
+        "REST agent status leaked the master token: {text}"
+    );
+    assert!(
+        !text.contains("rtsp://"),
+        "REST agent status leaked an RTSP URL"
+    );
+    assert!(
+        !text.contains("/media/hls/"),
+        "REST agent status leaked an HLS URL"
+    );
+    assert!(
+        !text.contains("snapshot?token="),
+        "REST agent status leaked a snapshot URL"
+    );
 
     agent.abort();
 }
@@ -671,6 +757,10 @@ pub(crate) fn cases() -> Vec<(&'static str, fn())> {
         (
             "snapshot_endpoint_returns_jpeg_bytes",
             snapshot_endpoint_returns_jpeg_bytes,
+        ),
+        (
+            "rest_agent_status_contains_no_master_token",
+            rest_agent_status_contains_no_master_token,
         ),
     ]
 }

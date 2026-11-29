@@ -254,16 +254,18 @@ admin/back-compat Basic-auth password (username = agent id):
 | Stream source | the `rtsp_url` from `GET /api/agents/{id}/media` (or `rtsp://<server>:8554/live/<agent_id>`) |
 | Username | `<agent_id>` (ignored when the stream source already carries `user:pass@`) |
 | Password | `<server-token>` only for the admin/back-compat path; prefer the signed URL |
-| Still image URL | `http://<server>:8787/api/agents/<agent_id>/snapshot?token=<server-token>` |
+| Still image URL | the `snapshot_url` from `GET /api/agents/{id}/media` (or `http://<server>:8787/api/agents/<agent_id>/snapshot?token=<playback-token>`) |
 
-HLS (H.264 + AAC), with the server token in the path:
+HLS (H.264 + AAC), with the agent's signed, scoped playback token in the path:
 
-`http://<server>:8787/media/hls/<agent_id>/<server-token>/index.m3u8`
+`http://<server>:8787/media/hls/<agent_id>/<playback-token>/index.m3u8`
 
-HLS embeds the server token; RTSP URLs returned by the server embed the signed,
-agent-scoped token instead, so a viewer with one agent's URL cannot read
-another agent. A player that cannot send Basic auth can use the RTSP query
-fallback instead: `rtsp://<server>:8554/live/<agent_id>?token=<server-token>`.
+HLS, snapshot, and RTSP URLs returned by the server all embed the signed,
+agent-scoped playback token instead of the server token, so a viewer with one
+agent's URL cannot read another agent; the master token is never placed in a
+viewer-facing URL. A player that cannot send Basic auth can use the RTSP query
+fallback instead: `rtsp://<server>:8554/live/<agent_id>?token=<server-token>`
+(the admin/back-compat master token, still accepted on the RTSP gate only).
 Prefer RTSP on the trusted LAN. Audio is available over HLS and RTSP (AAC), and
 in the screen-spy web UI.
 

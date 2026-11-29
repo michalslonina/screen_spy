@@ -37,6 +37,10 @@ struct Args {
     /// it to the RTMP stream name or RTSP URI as `?token=...`.
     #[arg(long, value_name = "AGENT_ID")]
     mint_media_token: Option<String>,
+    /// Print a signed, agent-scoped playback token for AGENT_ID and exit.
+    /// Viewer-facing HLS/snapshot/RTSP URLs carry this token, never the master.
+    #[arg(long, value_name = "AGENT_ID")]
+    mint_playback_token: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -132,6 +136,21 @@ fn real_main() -> Result<()> {
         println!(
             "{}",
             screen_spy_media::mint_publish_token(&token, agent_id, expires_at)
+        );
+        return Ok(());
+    }
+    if let Some(agent_id) = args.mint_playback_token.as_deref() {
+        if !screen_spy_media::valid_media_agent_id(agent_id) {
+            bail!(
+                "invalid agent id {agent_id:?}; expected [A-Za-z0-9._-]{{1,64}} \
+                 not starting with a dot"
+            );
+        }
+        let ttl = file_cfg.media.playback_token_ttl_secs;
+        let now_secs = screen_spy_common::now_ms() / 1000;
+        println!(
+            "{}",
+            screen_spy_media::mint_playback_token(&token, agent_id, ttl, now_secs)
         );
         return Ok(());
     }

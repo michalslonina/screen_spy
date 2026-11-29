@@ -30,6 +30,7 @@ use crate::hub::{
 };
 use screen_spy_media::{
     hls_cache_control, hls_content_type, hls_file_path, valid_hls_file, valid_media_agent_id,
+    verify_playback_token,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -52,7 +53,6 @@ pub fn build_router(hub: Arc<Hub>) -> Router {
         .route("/agents/{agent_id}/logs", get(get_logs))
         .route("/agents/{agent_id}/segments/{name}", get(download_segment))
         .route("/agents/{agent_id}/command", post(post_command))
-        .route("/agents/{agent_id}/snapshot", get(snapshot))
         .route("/agents/{agent_id}/media", get(get_media))
         .route("/agents/{agent_id}/media/start", post(start_media))
         .route("/agents/{agent_id}/media/stop", post(stop_media))
@@ -64,6 +64,10 @@ pub fn build_router(hub: Arc<Hub>) -> Router {
         .route("/ws", get(ui_ws))
         .route("/agent", get(agent_ws))
         .route("/media/hls/{agent_id}/{token}/{file}", get(hls_file))
+        // The snapshot route takes its own viewer-facing auth: the admin CLI
+        // sends the master token as `Authorization: Bearer`, while the URL the
+        // server returns carries the agent's scoped playback token as `?token=`.
+        .route("/api/agents/{agent_id}/snapshot", get(snapshot))
         .nest("/api", api)
         .with_state(hub)
 }
@@ -150,11 +154,35 @@ async fn post_command(
 
 /// One-shot still. Query parameters are optional; invalid values fall back to
 /// the agent's `[snapshot]` defaults rather than failing the request.
+///
+/// Auth is split by credential position: the admin/control path sends the
+/// master token as `Authorization: Bearer` (the CLI snapshot command), while
+/// the viewer-facing URL carries the agent's scoped playback token as `?token=`.
+/// The master token is rejected in the `?token=` position so it never has to be
+/// placed in a viewer-facing URL.
 async fn snapshot(
     State(hub): State<Arc<Hub>>,
     Path(agent_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
+    if !valid_media_agent_id(&agent_id) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid agent_id");
+    }
+    let admin = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|token| token_matches(&hub.token, Some(token)))
+        .unwrap_or(false);
+    let viewer = params
+        .get("token")
+        .map(|token| verify_playback_token(&hub.token, &agent_id, token))
+        .unwrap_or(false);
+    if !admin && !viewer {
+        return json_error(StatusCode::UNAUTHORIZED, "missing or invalid token");
+    }
+
     let max_width = params
         .get("max_width")
         .and_then(|value| value.parse::<u32>().ok());
@@ -186,8 +214,9 @@ async fn snapshot(
     }
 }
 
-/// Live media URLs and audio capabilities. Requires the server token; the HLS
-/// URL embeds that token because media elements cannot send an auth header.
+/// Live media URLs and audio capabilities. Requires the server token; the
+/// returned URLs embed a signed, agent-scoped playback token (HLS in the path,
+/// snapshot as `?token=`, RTSP as Basic userinfo), never the master token.
 async fn get_media(
     State(hub): State<Arc<Hub>>,
     Path(agent_id): Path<String>,
@@ -336,17 +365,19 @@ async fn stop_media(State(hub): State<Arc<Hub>>, Path(agent_id): Path<String>) -
 }
 
 /// Serve one HLS playlist or segment. The token is in the path so a browser
-/// media element can fetch it without an Authorization header; it is checked in
-/// constant time. Only the packager's exact filenames are served.
+/// media element can fetch it without an Authorization header. It must be the
+/// signed, agent-scoped playback token for exactly this agent: the master
+/// token, a publish token, and another agent's playback token are all rejected.
+/// Only the packager's exact filenames are served.
 async fn hls_file(
     State(hub): State<Arc<Hub>>,
     Path((agent_id, token, file)): Path<(String, String, String)>,
 ) -> Response {
-    if !token_matches(&hub.token, Some(&token)) {
-        return json_error(StatusCode::UNAUTHORIZED, "missing or invalid token");
-    }
     if !valid_media_agent_id(&agent_id) || !valid_hls_file(&file) {
         return json_error(StatusCode::BAD_REQUEST, "invalid media path");
+    }
+    if !verify_playback_token(&hub.token, &agent_id, &token) {
+        return json_error(StatusCode::UNAUTHORIZED, "missing or invalid token");
     }
     let Some(plane) = hub.media() else {
         return json_error(StatusCode::NOT_FOUND, "live media is not available");

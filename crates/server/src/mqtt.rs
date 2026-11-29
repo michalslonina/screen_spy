@@ -1483,6 +1483,51 @@ pub(crate) mod tests {
     }
 
     #[cfg_attr(test, test)]
+    fn state_and_discovery_payloads_contain_no_master_token() {
+        let cfg = MqttConfig::default();
+        let mut summary = agent("cam", "cam", Some("Cam"));
+        summary.status.media = Some(screen_spy_proto::MediaStatus {
+            active: true,
+            ..Default::default()
+        });
+
+        let secret = "master-token-must-not-leak";
+        let state = state_publication(&cfg, &summary);
+        let text = String::from_utf8_lossy(&state.payload);
+        assert!(
+            !text.contains(secret),
+            "MQTT state payload leaked the master token"
+        );
+        assert!(
+            !text.contains("token="),
+            "MQTT state payload leaked a token"
+        );
+        assert!(
+            !text.contains("rtsp://"),
+            "MQTT state payload leaked an RTSP URL"
+        );
+        assert!(
+            !text.contains("/media/hls/"),
+            "MQTT state payload leaked an HLS URL"
+        );
+
+        for publication in discovery_publications(&cfg, &summary) {
+            let text = String::from_utf8_lossy(&publication.payload);
+            assert!(
+                !text.contains(secret),
+                "MQTT discovery payload leaked the master token"
+            );
+            assert!(
+                !text.contains("token="),
+                "MQTT discovery payload leaked a token"
+            );
+            assert!(!text.contains("rtsp://"));
+            assert!(!text.contains("/media/hls/"));
+            assert!(!text.contains("snapshot?token="));
+        }
+    }
+
+    #[cfg_attr(test, test)]
     fn state_json_contains_template_fields() {
         let cfg = MqttConfig::default();
         let mut summary = agent("weronika-t570", "weronika-t570", Some("Weronika"));
@@ -1817,6 +1862,10 @@ pub(crate) mod tests {
             (
                 "state_json_contains_template_fields",
                 state_json_contains_template_fields,
+            ),
+            (
+                "state_and_discovery_payloads_contain_no_master_token",
+                state_and_discovery_payloads_contain_no_master_token,
             ),
             (
                 "birth_message_triggers_republish",

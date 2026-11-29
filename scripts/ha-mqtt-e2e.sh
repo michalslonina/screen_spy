@@ -538,17 +538,30 @@ FIRST_SEG_MS=$(( (FIRST_NS - START_NS) / 1000000 ))
 SEGS=$(find "$HLS_DIR/live/$AGENT" -maxdepth 1 -type f -name 'seg*.ts' | wc -l)
 record hls-output PASS "$SEGS segments; first playlist in ${FIRST_SEG_MS} ms"
 
-ROUTE_CODE=$(curl -s -o "$ROUTE_PLAYLIST" -w '%{http_code}' \
+# The HLS route only accepts the agent's scoped playback token, never the
+# master token. Mint one the way the server does for `hls_url`, and prove the
+# master token is rejected in the path.
+PLAYBACK=$("$SERVER_BIN" --config "$SERVER_CFG" --mint-playback-token "$AGENT" 2>>"$LOG")
+[ -n "$PLAYBACK" ] || abort_control "server printed no playback token for $AGENT"
+MASTER_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
   "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$SECRET/index.m3u8")
+if [ "$MASTER_CODE" = 401 ]; then
+  record hls-master-token PASS "rejected (401)"
+else
+  record hls-master-token FAIL "expected 401, got $MASTER_CODE"
+fi
+
+ROUTE_CODE=$(curl -s -o "$ROUTE_PLAYLIST" -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$PLAYBACK/index.m3u8")
 if [ "$ROUTE_CODE" = 200 ] && head -n 1 "$ROUTE_PLAYLIST" | grep -q '^#EXTM3U'; then
-  record hls-route PASS "HTTP 200, authenticated playlist"
+  record hls-route PASS "HTTP 200, playback-token playlist"
 else
   record hls-route FAIL "HTTP $ROUTE_CODE or playlist body invalid"
 fi
 
 capture "hls route ffprobe streams" timeout 20 \
   ffprobe -v error -allowed_extensions ALL \
-  -i "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$SECRET/index.m3u8" \
+  -i "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$PLAYBACK/index.m3u8" \
   -show_entries stream=codec_type,codec_name -of json
 if [ $? -ne 0 ]; then
   record hls-video FAIL "ffprobe failed on the authenticated route"

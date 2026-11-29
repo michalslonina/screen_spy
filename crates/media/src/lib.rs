@@ -13,8 +13,9 @@
 //! (`vendor/arcly-stream`). RTSP playback is gated by an `EgressGate` that
 //! requires either the server shared token (constant-time, the admin path) or
 //! a signed per-agent token minted with [`mint_playback_token`]. Playback URLs
-//! handed to viewers carry the signed agent-scoped form, never the master
-//! token. HLS output is H.264 + AAC when the publisher sends AAC over RTMP.
+//! handed to viewers — HLS, RTSP, and snapshot — carry the signed agent-scoped
+//! form, never the master token. HLS output is H.264 + AAC when the publisher
+//! sends AAC over RTMP.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -352,10 +353,10 @@ impl MediaPlane {
         publish_url(&self.config, secret, agent_id, fallback_host, now_ms)
     }
 
-    /// Media URLs and audio capabilities for one agent. The RTSP URL embeds a
-    /// signed, agent-scoped playback token (never the master `token`); the HLS
-    /// URL keeps the master token in its path because media elements cannot
-    /// send an auth header.
+    /// Media URLs and audio capabilities for one agent. Every URL embeds a
+    /// signed, agent-scoped playback token (never the master `token`): the RTSP
+    /// URL as Basic userinfo, the HLS URL in its path, and the snapshot URL as
+    /// `?token=` — media elements cannot send an auth header.
     pub fn media_info(
         &self,
         token: &str,
@@ -538,6 +539,18 @@ pub fn mint_playback_token(secret: &str, agent_id: &str, ttl_secs: u64, now_secs
     TokenAuthenticator::new(secret).sign(&playback_signing_key(agent_id), expires_at)
 }
 
+/// Verify a presented credential as the agent's scoped playback token.
+///
+/// This is the gate the HLS and snapshot routes use: only a token minted with
+/// [`mint_playback_token`] for exactly this agent verifies. The master token,
+/// a publish token (signed over `live/<agent>`), another agent's playback
+/// token, and an empty token all fail.
+pub fn verify_playback_token(secret: &str, agent_id: &str, presented: &str) -> bool {
+    TokenAuthenticator::new(secret)
+        .verify(&playback_signing_key(agent_id), presented)
+        .is_ok()
+}
+
 /// Reject a playback-token TTL that would overflow the signed token's Unix-time
 /// expiry field when added to the current wall clock. `0` (never expires) is
 /// always valid.
@@ -610,6 +623,24 @@ pub fn join_url(base: &str, path: &str) -> String {
 /// HLS URL: absolute when `base` is set, otherwise the relative route path.
 pub fn hls_url(base: Option<&str>, agent_id: &str, token: &str, file: &str) -> String {
     let path = hls_route(agent_id, token, file);
+    match base.map(str::trim).filter(|base| !base.is_empty()) {
+        Some(base) => join_url(base, &path),
+        None => path,
+    }
+}
+
+/// Relative snapshot route path with an agent-scoped playback token in the
+/// query. Media players cannot send an `Authorization` header, so the snapshot
+/// URL carries the token the same way the HLS URL carries it in its path.
+pub fn snapshot_route(agent_id: &str, token: &str) -> String {
+    format!("/api/agents/{agent_id}/snapshot?token={token}")
+}
+
+/// Snapshot URL: absolute when `base` is set, otherwise the relative route
+/// path. The `?token=` value is the agent-scoped playback token, never the
+/// master token.
+pub fn snapshot_url(base: Option<&str>, agent_id: &str, token: &str) -> String {
+    let path = snapshot_route(agent_id, token);
     match base.map(str::trim).filter(|base| !base.is_empty()) {
         Some(base) => join_url(base, &path),
         None => path,
@@ -802,11 +833,13 @@ pub struct MediaInfo {
 }
 
 impl MediaInfo {
-    /// Build the media descriptor. The HLS URL embeds the server token in its
-    /// path because browser media elements cannot send an Authorization header.
-    /// The RTSP URL embeds a signed, agent-scoped playback token minted with
-    /// [`mint_playback_token`] instead of the master token, so a viewer that
-    /// receives the URL cannot replay it against another agent's stream.
+    /// Build the media descriptor. Every viewer-facing URL embeds a signed,
+    /// agent-scoped playback token minted with [`mint_playback_token`]: the HLS
+    /// URL carries it in the path (browser media elements cannot send an
+    /// Authorization header), the snapshot URL carries it as `?token=`, and the
+    /// RTSP URL embeds it as Basic userinfo. The master token never appears in
+    /// any of them, so a viewer that receives one URL cannot replay it against
+    /// another agent's stream.
     pub fn new(
         config: &MediaConfig,
         token: &str,
@@ -815,16 +848,11 @@ impl MediaInfo {
         now_secs: u64,
     ) -> Self {
         let base = config.public_base_url.as_deref();
-        let snapshot_path = format!("/api/agents/{agent_id}/snapshot");
-        let snapshot_url = match base.map(str::trim).filter(|base| !base.is_empty()) {
-            Some(base) => join_url(base, &snapshot_path),
-            None => snapshot_path,
-        };
         let playback =
             mint_playback_token(token, agent_id, config.playback_token_ttl_secs, now_secs);
         Self {
             agent_id: agent_id.to_string(),
-            hls_url: hls_url(base, agent_id, token, "index.m3u8"),
+            hls_url: hls_url(base, agent_id, &playback, "index.m3u8"),
             rtsp_url: rtsp_url(
                 config.public_rtsp_url.as_deref(),
                 &config.rtsp_bind,
@@ -832,7 +860,7 @@ impl MediaInfo {
                 agent_id,
                 &playback,
             ),
-            snapshot_url,
+            snapshot_url: snapshot_url(base, agent_id, &playback),
             // HLS and RTSP both carry AAC from an RTMP publisher. RTSP ingest
             // still drops AAC; only egress is affected here.
             audio: MediaAudio {
@@ -872,6 +900,14 @@ mod tests {
         let authority = rest.split('/').next()?;
         let userinfo = authority.rsplit_once('@')?.0;
         userinfo.split_once(':').map(|(_, token)| token.to_string())
+    }
+
+    /// Extract the token from an HLS URL path (`/media/hls/<agent>/<token>/<file>`).
+    fn hls_token(url: &str) -> Option<String> {
+        let rest = url.split("/media/hls/").nth(1)?;
+        let mut parts = rest.splitn(3, '/');
+        let _agent = parts.next()?;
+        parts.next().map(str::to_string)
     }
 
     #[cfg_attr(test, test)]
@@ -1044,13 +1080,31 @@ rtmp_bind = "127.0.0.1:19350"
         cfg.public_base_url = Some("https://spy.example/".into());
         cfg.public_rtsp_url = Some("rtsp://spy.example:8554".into());
         let info = MediaInfo::new(&cfg, "tok", "cam", None, now_unix_secs());
-        assert_eq!(
-            info.hls_url,
-            "https://spy.example/media/hls/cam/tok/index.m3u8"
+        assert!(
+            info.hls_url
+                .starts_with("https://spy.example/media/hls/cam/"),
+            "unexpected hls_url: {}",
+            info.hls_url
         );
-        assert_eq!(
-            info.snapshot_url,
-            "https://spy.example/api/agents/cam/snapshot"
+        assert!(
+            info.hls_url.ends_with("/index.m3u8"),
+            "unexpected hls_url: {}",
+            info.hls_url
+        );
+        assert!(
+            !info.hls_url.contains("tok"),
+            "master token leaked into hls_url"
+        );
+        assert!(
+            info.snapshot_url
+                .starts_with("https://spy.example/api/agents/cam/snapshot?token="),
+            "unexpected snapshot_url: {}",
+            info.snapshot_url
+        );
+        assert!(
+            !info.snapshot_url.contains("token=tok"),
+            "master token leaked into snapshot_url: {}",
+            info.snapshot_url
         );
         assert!(info.audio.hls);
         assert!(info.audio.rtsp);
@@ -1071,14 +1125,22 @@ rtmp_bind = "127.0.0.1:19350"
             .verify(&stream_key("cam"), &playback)
             .is_err());
 
+        // All three viewer URLs share the one minted playback token.
+        let hls = hls_token(&info.hls_url).expect("hls token");
+        let snapshot = info
+            .snapshot_url
+            .rsplit_once("token=")
+            .expect("snapshot token")
+            .1;
+        assert_eq!(hls, playback);
+        assert_eq!(snapshot, playback);
+
         let value = serde_json::to_value(&info).unwrap();
         assert_eq!(value["agent_id"], "cam");
         assert_eq!(value["audio"]["hls"], true);
         assert_eq!(value["audio"]["rtsp"], true);
-        assert_eq!(
-            value["hls_url"],
-            "https://spy.example/media/hls/cam/tok/index.m3u8"
-        );
+        assert_eq!(value["hls_url"], info.hls_url.as_str());
+        assert_eq!(value["snapshot_url"], info.snapshot_url.as_str());
     }
 
     #[cfg_attr(test, test)]
@@ -1090,8 +1152,13 @@ rtmp_bind = "127.0.0.1:19350"
             Some("spy.lan:8787"),
             now_unix_secs(),
         );
-        assert_eq!(info.hls_url, "/media/hls/cam/tok/index.m3u8");
-        assert_eq!(info.snapshot_url, "/api/agents/cam/snapshot");
+        assert!(info.hls_url.starts_with("/media/hls/cam/"));
+        assert!(info.hls_url.ends_with("/index.m3u8"));
+        assert!(!info.hls_url.contains("tok"));
+        assert!(info
+            .snapshot_url
+            .starts_with("/api/agents/cam/snapshot?token="));
+        assert!(!info.snapshot_url.contains("token=tok"));
         assert!(
             info.rtsp_url.starts_with("rtsp://cam:"),
             "unexpected rtsp_url: {}",
@@ -1103,6 +1170,67 @@ rtmp_bind = "127.0.0.1:19350"
         assert!(TokenAuthenticator::new("tok")
             .verify(&playback_signing_key("cam"), &playback)
             .is_ok());
+        assert_eq!(hls_token(&info.hls_url).as_deref(), Some(playback.as_str()));
+    }
+
+    #[cfg_attr(test, test)]
+    fn viewer_hls_and_snapshot_urls_carry_scoped_tokens_not_the_master() {
+        let secret = "master-secret";
+        let playback = mint_playback_token(secret, "cam", 0, now_unix_secs());
+        let auth = TokenAuthenticator::new(secret);
+
+        // Every HLS file URL a viewer can fetch — master playlist, media
+        // playlist, and a segment — embeds the scoped playback token, never the
+        // master token, and is not a publish credential.
+        for file in ["master.m3u8", "index.m3u8", "seg0.ts"] {
+            for base in [None, Some("https://spy.example/")] {
+                let url = hls_url(base, "cam", &playback, file);
+                assert!(
+                    url.contains(&playback),
+                    "URL missing the playback token: {url}"
+                );
+                assert!(
+                    !url.contains(secret),
+                    "master token leaked into HLS URL: {url}"
+                );
+                let token = hls_token(&url).expect("hls token");
+                assert!(auth.verify(&playback_signing_key("cam"), &token).is_ok());
+                assert!(auth.verify(&stream_key("cam"), &token).is_err());
+            }
+        }
+
+        // The snapshot URL carries the same scoped token as `?token=`.
+        for base in [None, Some("https://spy.example/")] {
+            let url = snapshot_url(base, "cam", &playback);
+            assert!(
+                url.contains(&format!("?token={playback}")),
+                "snapshot URL missing the playback token: {url}"
+            );
+            assert!(
+                !url.contains(secret),
+                "master token leaked into snapshot URL: {url}"
+            );
+            let token = url.rsplit_once("token=").expect("snapshot token").1;
+            assert!(auth.verify(&playback_signing_key("cam"), token).is_ok());
+            assert!(auth.verify(&stream_key("cam"), token).is_err());
+        }
+    }
+
+    #[cfg_attr(test, test)]
+    fn playback_token_verification_accepts_own_and_rejects_others() {
+        let secret = "master-secret";
+        let own = mint_playback_token(secret, "cam", 0, now_unix_secs());
+        let other = mint_playback_token(secret, "other", 0, now_unix_secs());
+        let publish = mint_publish_token(secret, "cam", 9_999_999_999);
+
+        assert!(verify_playback_token(secret, "cam", &own));
+        // The master token, a publish token, another agent's playback token,
+        // an empty token, and a token minted with a different secret all fail.
+        assert!(!verify_playback_token(secret, "cam", secret));
+        assert!(!verify_playback_token(secret, "cam", &publish));
+        assert!(!verify_playback_token(secret, "cam", &other));
+        assert!(!verify_playback_token(secret, "cam", ""));
+        assert!(!verify_playback_token("wrong-secret", "cam", &own));
     }
 
     #[cfg_attr(test, test)]
@@ -1515,6 +1643,14 @@ rtmp_bind = "127.0.0.1:19350"
             (
                 "media_info_is_relative_without_public_origins",
                 media_info_is_relative_without_public_origins,
+            ),
+            (
+                "viewer_hls_and_snapshot_urls_carry_scoped_tokens_not_the_master",
+                viewer_hls_and_snapshot_urls_carry_scoped_tokens_not_the_master,
+            ),
+            (
+                "playback_token_verification_accepts_own_and_rejects_others",
+                playback_token_verification_accepts_own_and_rejects_others,
             ),
             (
                 "publish_url_uses_the_public_origin_or_derives_from_the_bind",

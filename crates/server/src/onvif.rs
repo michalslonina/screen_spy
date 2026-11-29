@@ -3,7 +3,8 @@
 //! One ONVIF device represents the whole server. Each connected agent is one
 //! media profile (token = agent id), and [`GetStreamUri`]/[`GetSnapshotUri`]
 //! resolve a profile token against the agent registry, reusing the media
-//! plane's RTSP/snapshot URLs rather than minting new ones.
+//! plane's RTSP/snapshot URLs rather than minting new ones. Both URLs carry a
+//! signed, agent-scoped playback token, never the master token.
 //!
 //! Authentication accepts what real Home Assistant installs send (the
 //! `onvif-zeep` client, which signs SOAP requests with a WS-Security
@@ -663,16 +664,13 @@ fn snapshot_uri(state: &OnvifState, xml: &str) -> Result<String, (String, String
     let profile = profile_token(xml)?;
     resolve_profile(state, &profile)?;
     let media = state.hub.media_config().cloned().unwrap_or_default();
-    let path = format!("/api/agents/{profile}/snapshot?token={}", state.hub.token);
-    let uri = match media
-        .public_base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|base| !base.is_empty())
-    {
-        Some(base) => screen_spy_media::join_url(base, &path),
-        None => path,
-    };
+    let playback = screen_spy_media::mint_playback_token(
+        &state.hub.token,
+        &profile,
+        media.playback_token_ttl_secs,
+        screen_spy_common::now_ms() / 1000,
+    );
+    let uri = screen_spy_media::snapshot_url(media.public_base_url.as_deref(), &profile, &playback);
     Ok(media_uri_response("GetSnapshotUri", &uri))
 }
 
