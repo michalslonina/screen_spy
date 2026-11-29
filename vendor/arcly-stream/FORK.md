@@ -135,8 +135,9 @@ All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`,
 11. `src/packager/{mod,engine,playlist}.rs`: **HLS start sequence**.
     `HlsSegmenter::with_start_seq` / `SegmentEngine::with_start_seq` number
     segments from a seed; `HlsPlaylist::with_start_seq` seeds
-    `#EXT-X-MEDIA-SEQUENCE`, and `push` never moves it backwards. `new()`
-    delegates with 0, so upstream behavior is unchanged. The media supervisor
+    `#EXT-X-MEDIA-SEQUENCE`, and `push` never moves it backwards. `new()` routes
+    through `SegmentEngine::new` / `HlsPlaylist::new`, which delegate with 0, so
+    upstream behavior is unchanged. The media supervisor
     scans `live/<agent>/` for `segN.ts` at each spawn and seeds past the highest
     (capped at 1e9) so segment URIs and the media sequence survive a publisher
     reconnect or process restart.

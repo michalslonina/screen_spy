@@ -243,7 +243,10 @@ impl<M: Muxer, S: StorageBackend> HlsSegmenter<M, S> {
         target_duration: u64,
         window: usize,
     ) -> Self {
-        Self::with_start_seq(muxer, storage, prefix, target_duration, window, 0)
+        Self::from_parts(
+            SegmentEngine::new(muxer, storage, prefix, target_duration),
+            HlsPlaylist::new(target_duration, window),
+        )
     }
 
     /// Like [`new`](Self::new), but the first segment is numbered `start_seq`
@@ -261,15 +264,16 @@ impl<M: Muxer, S: StorageBackend> HlsSegmenter<M, S> {
         window: usize,
         start_seq: u64,
     ) -> Self {
+        Self::from_parts(
+            SegmentEngine::with_start_seq(muxer, storage, prefix, target_duration, start_seq),
+            HlsPlaylist::with_start_seq(target_duration, window, start_seq),
+        )
+    }
+
+    fn from_parts(engine: SegmentEngine<M, S>, playlist: HlsPlaylist) -> Self {
         Self {
-            engine: SegmentEngine::with_start_seq(
-                muxer,
-                storage,
-                prefix,
-                target_duration,
-                start_seq,
-            ),
-            playlist: HlsPlaylist::with_start_seq(target_duration, window, start_seq),
+            engine,
+            playlist,
             master_written: false,
             codec_string: None,
             part_target_ms: 0,
