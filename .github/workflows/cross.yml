@@ -1,0 +1,208 @@
+name: cross-platform
+
+# Build the three binaries for platforms the main package workflow cannot
+# cover: Linux arm64 (cross-built under QEMU in the Ubuntu 24.04 image),
+# macOS (x86_64 and Apple Silicon), and Windows (x86_64 and 32-bit i686).
+#
+# Build-only pass: these jobs compile and package tarballs/zips, they do not
+# run the ffmpeg-driven e2e gates (those are Linux x86_64 only). A tag run
+# attaches the artifacts to the GitHub Release that `package.yml` creates; the
+# attach job waits for that release to exist first, so the two workflows never
+# race to create it.
+#
+# Windows: the i686 build is the legacy path — it runs on 32-bit Windows and on
+# 64-bit Windows 11 through WoW64. Both are MSVC builds of the same toolchain;
+# the runtime floor is Windows 10, which xcap's screen-capture API requires.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feat/29-cross-platform']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    outputs:
+      value: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        run: |
+          if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
+            value=${GITHUB_REF#refs/tags/v}
+          else
+            base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+            value="$base~git$(git rev-parse --short HEAD)"
+          fi
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+          echo "building $value"
+
+  linux-arm64:
+    name: linux arm64 (Ubuntu 24.04 under QEMU)
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      # Same image and same native deps as the x86_64 packaging build; only the
+      # platform differs, so the binary links against the same glibc floor.
+      - name: Build the arm64 toolchain image
+        run: |
+          docker buildx build --platform linux/arm64 \
+            -f packaging/ubuntu-24.04.Dockerfile \
+            -t screen-spy-build:24.04-arm64 --load .
+
+      # Inside the image package-build.sh only compiles and exits; staging is a
+      # host-side step, and here the host is the GitHub runner, so the binaries
+      # are copied from the bind-mounted target directory instead.
+      - name: Compile under emulation
+        run: |
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD:/src" -v "$PWD/dist-arm64:/target" -w /src \
+            -e CARGO_TARGET_DIR=/target \
+            screen-spy-build:24.04-arm64 \
+            /src/scripts/package-build.sh
+
+      - name: Package the arm64 tarball
+        run: |
+          set -eu
+          v='${{ needs.version.outputs.value }}'
+          out="dist/screen-spy-${v}-linux-arm64"
+          mkdir -p "$out"
+          # The container ran as root; the runner can read them for packaging.
+          sudo cp dist-arm64/dist/screen-spy-server dist-arm64/dist/screen-spy \
+                  dist-arm64/dist/screen-spy-agent "$out/"
+          sudo chmod 0755 "$out"/*
+          tar -C dist -czf "dist/screen-spy-${v}-linux-arm64.tar.gz" "screen-spy-${v}-linux-arm64"
+          file "$out/screen-spy-server"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-spy-cross-linux-arm64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  macos:
+    name: macos (${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-13
+            arch: x86_64
+          - runner: macos-14
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: |
+          cargo build --profile dist --locked \
+            --bin screen-spy-server --bin screen-spy --bin screen-spy-agent
+
+      - name: Package the tarball
+        run: |
+          set -eu
+          v='${{ needs.version.outputs.value }}'
+          name="screen-spy-${v}-macos-${{ matrix.arch }}"
+          mkdir -p "dist/$name"
+          cp target/dist/screen-spy-server target/dist/screen-spy \
+             target/dist/screen-spy-agent "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          file "dist/$name/screen-spy-server"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-spy-cross-macos-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: windows (${{ matrix.arch }})
+    needs: version
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x86_64
+          - target: i686-pc-windows-msvc
+            arch: i686
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: |
+          cargo build --profile dist --locked --target ${{ matrix.target }} `
+            --bin screen-spy-server --bin screen-spy --bin screen-spy-agent
+
+      - name: Package the zip
+        shell: pwsh
+        run: |
+          $v = '${{ needs.version.outputs.value }}'
+          $name = "screen-spy-$v-windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          $dir = "target/${{ matrix.target }}/dist"
+          Copy-Item "$dir/screen-spy-server.exe","$dir/screen-spy.exe","$dir/screen-spy-agent.exe" "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          Get-Item "dist/$name/screen-spy-server.exe" | Format-List Name,Length,VersionInfo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-spy-cross-windows-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: attach to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-arm64, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: screen-spy-cross-*
+          merge-multiple: true
+          path: dist
+
+      # package.yml creates the release after its own build and verify jobs
+      # (roughly ten minutes in). Wait for it rather than racing it.
+      - name: Upload the artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag='${{ github.ref_name }}'
+          for i in $(seq 1 60); do
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" dist/* --clobber
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "release $tag did not appear within 20 minutes" >&2
+          exit 1
