@@ -12,9 +12,14 @@ publish = false
 name = "arcly-prototype"
 path = "src/main.rs"
 
+[[bin]]
+name = "aac-limits"
+path = "src/bin/aac_limits.rs"
+
 [dependencies]
-# Pinned exactly: this prototype gates on 0.8.3 specifically.
-arcly-stream = { version = "=0.8.3", features = [
+# Gate against the CURRENT vendored fork, not crates.io. The fork keeps
+# version = "0.8.3"; the path is what selects the local source.
+arcly-stream = { path = "../../vendor/arcly-stream", features = [
     "rtmp",
     "rtsp",
     "hls",
