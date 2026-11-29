@@ -58,12 +58,23 @@ pub struct HlsPlaylist {
 impl HlsPlaylist {
     /// A live playlist holding `window` segments of up to `target_duration` secs.
     pub fn new(target_duration: u64, window: usize) -> Self {
+        Self::with_start_seq(target_duration, window, 0)
+    }
+
+    /// Like [`new`](Self::new), but `#EXT-X-MEDIA-SEQUENCE` starts at
+    /// `start_seq`.
+    ///
+    /// [`push`](Self::push) adopts the first segment's sequence, so a fresh
+    /// playlist produced by a segmenter seeded with the same value is already
+    /// correct. Seeding here additionally keeps a playlist written *before* its
+    /// first segment (a pre-roll) monotonically ahead of an earlier run.
+    pub fn with_start_seq(target_duration: u64, window: usize, start_seq: u64) -> Self {
         Self {
             target_duration,
             window: window.max(1),
             low_latency: false,
             part_target: 0.0,
-            media_sequence: 0,
+            media_sequence: start_seq,
             discontinuity_sequence: 0,
             segments: VecDeque::new(),
             map_uri: None,
@@ -89,7 +100,9 @@ impl HlsPlaylist {
     /// Append a segment, evicting the oldest if the window is full.
     pub fn push(&mut self, seg: Segment) {
         if self.segments.is_empty() {
-            self.media_sequence = seg.seq;
+            // Never move the media sequence backwards: a segmenter seeded past
+            // this playlist's start sequence (a reconnect) must not reset it.
+            self.media_sequence = self.media_sequence.max(seg.seq);
         }
         self.segments.push_back(seg);
         while self.segments.len() > self.window {
@@ -239,6 +252,21 @@ mod tests {
             discontinuity: false,
             parts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn with_start_seq_seeds_the_media_sequence() {
+        let pl = HlsPlaylist::with_start_seq(6, 3, 9);
+        assert!(pl.render().contains("#EXT-X-MEDIA-SEQUENCE:9\n"));
+    }
+
+    #[test]
+    fn push_never_moves_the_media_sequence_backwards() {
+        // A playlist seeded past a (hypothetical) lower first segment keeps the
+        // seeded sequence rather than adopting the smaller one.
+        let mut pl = HlsPlaylist::with_start_seq(6, 3, 10);
+        pl.push(seg(3, 2.0));
+        assert!(pl.render().contains("#EXT-X-MEDIA-SEQUENCE:10\n"));
     }
 
     #[test]

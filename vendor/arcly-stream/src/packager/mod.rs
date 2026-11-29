@@ -243,9 +243,33 @@ impl<M: Muxer, S: StorageBackend> HlsSegmenter<M, S> {
         target_duration: u64,
         window: usize,
     ) -> Self {
+        Self::with_start_seq(muxer, storage, prefix, target_duration, window, 0)
+    }
+
+    /// Like [`new`](Self::new), but the first segment is numbered `start_seq`
+    /// (and so is the playlist's initial media sequence), incrementing from
+    /// there.
+    ///
+    /// Pass one past the highest `segN.<ext>` already under `prefix` when
+    /// reconnecting a publisher to an existing output directory: segment URIs
+    /// are then never reused and `#EXT-X-MEDIA-SEQUENCE` never decreases.
+    pub fn with_start_seq(
+        muxer: M,
+        storage: S,
+        prefix: impl Into<String>,
+        target_duration: u64,
+        window: usize,
+        start_seq: u64,
+    ) -> Self {
         Self {
-            engine: SegmentEngine::new(muxer, storage, prefix, target_duration),
-            playlist: HlsPlaylist::new(target_duration, window),
+            engine: SegmentEngine::with_start_seq(
+                muxer,
+                storage,
+                prefix,
+                target_duration,
+                start_seq,
+            ),
+            playlist: HlsPlaylist::with_start_seq(target_duration, window, start_seq),
             master_written: false,
             codec_string: None,
             part_target_ms: 0,
@@ -501,6 +525,82 @@ mod tests {
         assert!(store.get("live/cam/seg0.ts").await.is_ok());
         // Segment payload is the concatenation of its frames' bytes.
         assert!(!store.get("live/cam/seg0.ts").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn with_start_seq_numbers_segments_and_playlist_from_the_seed() {
+        let store = InMemoryStorage::new();
+        let mut seg = HlsSegmenter::with_start_seq(
+            PassthroughMuxer::new("ts"),
+            store.clone(),
+            "live/reconnect",
+            2,
+            5,
+            7,
+        );
+
+        // Same frame pattern as `segments_on_keyframe_after_target_and_writes_playlist`:
+        // a cut at 2 s, another at 4 s, and a trailing flush.
+        for i in 0..5 {
+            let pts = i * 1000;
+            seg.push(&video_frame(pts, true)).await.unwrap();
+            seg.push(&video_frame(pts + 500, false)).await.unwrap();
+        }
+        seg.finish().await.unwrap();
+
+        // The first segment after the reconnect is seg7, not seg0, and
+        // numbering increments from the seed.
+        assert!(
+            store.get("live/reconnect/seg7.ts").await.is_ok(),
+            "first segment uses the seed"
+        );
+        assert!(
+            store.get("live/reconnect/seg8.ts").await.is_ok(),
+            "numbering increments from the seed"
+        );
+        let text = String::from_utf8(
+            store
+                .get("live/reconnect/index.m3u8")
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("#EXT-X-MEDIA-SEQUENCE:7\n"),
+            "playlist media sequence starts at the seed: {text}"
+        );
+        assert!(
+            text.contains("seg7.ts\n"),
+            "playlist references seg7: {text}"
+        );
+        assert!(
+            !text.contains("seg0.ts"),
+            "seed must not reset numbering to zero: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_still_starts_at_sequence_zero() {
+        let store = InMemoryStorage::new();
+        let mut seg = HlsSegmenter::new(
+            PassthroughMuxer::new("ts"),
+            store.clone(),
+            "live/fresh",
+            2,
+            5,
+        );
+        for i in 0..5 {
+            let pts = i * 1000;
+            seg.push(&video_frame(pts, true)).await.unwrap();
+            seg.push(&video_frame(pts + 500, false)).await.unwrap();
+        }
+        seg.finish().await.unwrap();
+
+        assert!(store.get("live/fresh/seg0.ts").await.is_ok());
+        let text =
+            String::from_utf8(store.get("live/fresh/index.m3u8").await.unwrap().to_vec()).unwrap();
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:0\n"), "{text}");
     }
 
     #[tokio::test]
