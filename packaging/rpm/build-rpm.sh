@@ -18,7 +18,10 @@
 # pair before rpmbuild:
 #   0.1.0~gitd6cd4a3  ->  Version 0.1.0, Release 0.gitd6cd4a3
 #   1.2.3             ->  Version 1.2.3,  Release 1
-# Release 0.<n> sorts below Release 1, so an untagged build stays below the tag.
+#   0.0.1-prelease    ->  Version 0.0.1,  Release 0.prelease
+# Release 0.<n> sorts below Release 1, so an untagged or pre-release build stays
+# below the release. A SemVer pre-release's hyphen becomes a dot in the RPM
+# Release because RPM forbids `-` there.
 #
 # rpmbuild is used wherever it is found: with rpm-build on the host the build
 # runs directly; on the Ubuntu CI runner (no rpmbuild) it runs inside a Fedora
@@ -83,6 +86,13 @@ case $version in
 *~*)
     rpm_version=${version%%~*}
     rpm_release="0.${version#*~}"
+    ;;
+*-*)
+    # SemVer pre-release tag (v0.0.1-prelease): keep the numeric Version and
+    # put the pre-release after the `0.` release prefix, with RPM-safe dots.
+    rpm_version=${version%%-*}
+    prerelease=${version#*-}
+    rpm_release="0.${prerelease//-/.}"
     ;;
 *)
     rpm_version=$version

@@ -244,3 +244,6 @@ jobs:
         with:
           files: artifacts/**
           generate_release_notes: true
+          # A SemVer pre-release tag (v0.0.1-prelease) publishes as a GitHub
+          # pre-release; a plain v1.2.3 tag publishes as the latest release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
