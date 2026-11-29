@@ -27,6 +27,23 @@ name = "all"
 path = "tests/all.rs"
 harness = false
 
+# The WHEP e2e viewer/probe. Built only with the `webrtc` feature, which also
+# pulls the str0m dependency below.
+[[bin]]
+name = "whep-probe"
+path = "src/bin/whep-probe.rs"
+test = false
+required-features = ["webrtc"]
+
+[features]
+# Forward the optional WHEP support to the server/media crates and add str0m
+# for the probe's own WHEP viewer (which must be a real peer, not the server).
+webrtc = [
+    "screen-spy-media/webrtc",
+    "screen-spy-server/webrtc",
+    "dep:str0m",
+]
+
 [dependencies]
 screen-spy-proto = { workspace = true, features = ["test-support"] }
 screen-spy-media = { workspace = true, features = ["test-support"] }
@@ -41,3 +58,9 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
     "logging",
 ] }
+# WHEP probe: a real str0m viewer + RTP analyzer. Only pulled in by `webrtc`.
+anyhow.workspace = true
+tokio.workspace = true
+str0m = { version = "=0.19.0", default-features = false, features = [
+    "aws-lc-rs",
+], optional = true }

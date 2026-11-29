@@ -9,6 +9,10 @@ use std::time::Instant;
 
 type Case = (&'static str, fn());
 
+/// The WHEP e2e viewer/probe, built only with the `webrtc` feature.
+#[cfg(feature = "webrtc")]
+pub mod whep_probe;
+
 pub fn run() -> i32 {
     // Panics are expected test failures; the runner prints them itself.
     let previous_hook = panic::take_hook();
