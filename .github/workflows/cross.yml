@@ -2,7 +2,7 @@ name: cross-platform
 
 # Build the three binaries for platforms the main package workflow cannot
 # cover: Linux arm64 (cross-built under QEMU in the Ubuntu 24.04 image),
-# macOS (x86_64 and Apple Silicon), and Windows (x86_64 and 32-bit i686).
+# macOS (x86_64 and Apple Silicon), and Windows x86_64.
 #
 # Build-only pass: these jobs compile and package tarballs/zips, they do not
 # run the ffmpeg-driven e2e gates (those are Linux x86_64 only). A tag run
@@ -10,9 +10,8 @@ name: cross-platform
 # attach job waits for that release to exist first, so the two workflows never
 # race to create it.
 #
-# Windows: the i686 build is the legacy path — it runs on 32-bit Windows and on
-# 64-bit Windows 11 through WoW64. Both are MSVC builds of the same toolchain;
-# the runtime floor is Windows 10, which xcap's screen-capture API requires.
+# Windows: MSVC x86_64 only. The runtime floor is Windows 10, which xcap's
+# screen-capture API requires.
 
 on:
   workflow_dispatch:
@@ -95,26 +94,31 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  # Both macOS slices build on the x86_64 runner: `macos-14` resolves to an
+  # arm64 larger-runner image this repo cannot use, and the x86_64 host can
+  # cross-compile the arm64 target with the SDK it already has.
   macos:
     name: macos (${{ matrix.arch }})
     needs: version
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-13
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-13
+          - target: x86_64-apple-darwin
             arch: x86_64
-          - runner: macos-14
+          - target: aarch64-apple-darwin
             arch: arm64
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Build
         run: |
-          cargo build --profile dist --locked \
+          cargo build --profile dist --locked --target ${{ matrix.target }} \
             --bin screen-spy-server --bin screen-spy --bin screen-spy-agent
 
       - name: Package the tarball
@@ -122,9 +126,9 @@ jobs:
           set -eu
           v='${{ needs.version.outputs.value }}'
           name="screen-spy-${v}-macos-${{ matrix.arch }}"
+          dir="target/${{ matrix.target }}/dist"
           mkdir -p "dist/$name"
-          cp target/dist/screen-spy-server target/dist/screen-spy \
-             target/dist/screen-spy-agent "dist/$name/"
+          cp "$dir/screen-spy-server" "$dir/screen-spy" "$dir/screen-spy-agent" "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           file "dist/$name/screen-spy-server"
 
@@ -144,8 +148,6 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             arch: x86_64
-          - target: i686-pc-windows-msvc
-            arch: i686
     steps:
       - uses: actions/checkout@v4
 
