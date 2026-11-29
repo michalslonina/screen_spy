@@ -94,13 +94,13 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  # Both macOS slices build on the x86_64 runner: `macos-14` resolves to an
-  # arm64 larger-runner image this repo cannot use, and the x86_64 host can
-  # cross-compile the arm64 target with the SDK it already has.
+  # Both macOS slices build on the Intel runner: `macos-13` was retired
+  # (2025-12-04) and the arm64 images are larger runners this repo cannot use,
+  # so the x86_64 host cross-compiles the arm64 target with the SDK it has.
   macos:
     name: macos (${{ matrix.arch }})
     needs: version
-    runs-on: macos-13
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
