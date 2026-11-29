@@ -53,3 +53,5 @@ rcgen = { version = "0.13", optional = true }
 [features]
 # Exposes the test functions to the single screen-spy-tests executable.
 test-support = ["dep:tokio-tungstenite", "dep:rcgen"]
+# Optional WHEP (WebRTC) playback routes and media-plane methods.
+webrtc = ["screen-spy-media/webrtc"]

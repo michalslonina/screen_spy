@@ -17,8 +17,12 @@
 //! form, never the master token. HLS output is H.264 + AAC when the publisher
 //! sends AAC over RTMP.
 
-use std::net::SocketAddr;
+#[cfg(feature = "webrtc")]
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "webrtc")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,8 +33,14 @@ use arcly_stream::inbound::IngestContext;
 use arcly_stream::packager::{HlsSegmenter, MpegTsMuxer};
 use arcly_stream::protocol::rtmp::RtmpHandler;
 use arcly_stream::protocol::rtsp::RtspServer;
+#[cfg(feature = "webrtc")]
+use arcly_stream::protocol::webrtc::{parse_trickle, DtlsSrtpTransport, WhepEndpoint};
 use arcly_stream::storage::FsStorage;
+#[cfg(feature = "webrtc")]
+use arcly_stream::StreamError;
 use arcly_stream::{AppSpec, Engine, PlaybackRegistry, StreamKey, TokenAuthenticator};
+#[cfg(feature = "webrtc")]
+use arcly_stream_webrtc::Str0mTransport;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -103,6 +113,14 @@ pub struct MediaConfig {
     /// URL after expiry. Revoking a non-expiring token means rotating the
     /// server token, since those URLs carry no expiry deadline.
     pub playback_token_ttl_secs: u64,
+    /// Enable WHEP (WebRTC) live playback. Requires a build with the `webrtc`
+    /// cargo feature; without it, `MediaPlane::start` fails rather than silently
+    /// serving nothing.
+    pub webrtc_enabled: bool,
+    /// Host address the per-session WHEP UDP socket binds to and advertises as
+    /// its ICE candidate. Required when `webrtc_enabled`; must be an address a
+    /// viewer can reach (`127.0.0.1` only for a same-host viewer).
+    pub webrtc_bind_ip: Option<String>,
 }
 
 impl Default for MediaConfig {
@@ -119,6 +137,8 @@ impl Default for MediaConfig {
             public_rtmp_url: None,
             public_rtmps_url: None,
             playback_token_ttl_secs: 0,
+            webrtc_enabled: false,
+            webrtc_bind_ip: None,
         }
     }
 }
@@ -149,6 +169,8 @@ impl MediaConfig {
 # public_rtmp_url = "rtmp://screen-spy.example.lan:1935"
 # public_rtmps_url = "rtmps://screen-spy.example.lan:1936"
 # playback_token_ttl_secs = 0  # RTSP playback token lifetime (0 = never expires)
+# webrtc_enabled = false       # WHEP (WebRTC) live playback; needs the `webrtc` build feature
+# webrtc_bind_ip = "192.168.1.10"  # viewer-reachable UDP bind address; never 0.0.0.0/[::]
 "#,
             default_hls_dir().display()
         )
@@ -172,6 +194,122 @@ pub fn validate_tls_binds(config: &MediaConfig, has_server_config: bool) -> Resu
         );
     }
     Ok(())
+}
+
+/// Resolve the configured `webrtc_bind_ip` for a started plane.
+///
+/// Without the `webrtc` cargo feature, enabling WHEP is a startup error: the
+/// build cannot serve a stream it has no DTLS-SRTP transport for.
+#[cfg(not(feature = "webrtc"))]
+pub fn webrtc_bind_ip(config: &MediaConfig) -> Result<IpAddr> {
+    let _ = config;
+    anyhow::bail!(
+        "[media] webrtc_enabled = true requires a build with the `webrtc` cargo \
+         feature; rebuild with --features screen-spy-server/webrtc"
+    )
+}
+
+/// Resolve the configured `webrtc_bind_ip` for a started plane.
+///
+/// The address must parse as an IPv4/IPv6 literal and must not be unspecified:
+/// `0.0.0.0`/`[::]` cannot be advertised as an ICE candidate to a viewer.
+#[cfg(feature = "webrtc")]
+pub fn webrtc_bind_ip(config: &MediaConfig) -> Result<IpAddr> {
+    let Some(value) = config
+        .webrtc_bind_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        anyhow::bail!(
+            "[media] webrtc_enabled = true requires webrtc_bind_ip (a viewer-reachable \
+             IPv4/IPv6 address)"
+        );
+    };
+    let ip: IpAddr = value.parse().with_context(|| {
+        format!("invalid [media] webrtc_bind_ip {value:?} (expected an IPv4 or IPv6 address)")
+    })?;
+    if ip.is_unspecified() {
+        anyhow::bail!(
+            "[media] webrtc_bind_ip must be a viewer-reachable address, not {ip} \
+             (0.0.0.0/[::] cannot be advertised to viewers)"
+        );
+    }
+    Ok(ip)
+}
+
+/// Hard cap on concurrent WHEP sessions. Each session owns one UDP socket and
+/// one str0m driver; the cap bounds resource use from token-holding viewers.
+#[cfg(feature = "webrtc")]
+pub const MAX_WHEP_SESSIONS: usize = 32;
+
+/// Session identifier shape: lowercase hexadecimal of a monotonic counter.
+#[cfg(feature = "webrtc")]
+fn whep_session_id(counter: u64) -> String {
+    format!("{counter:x}")
+}
+
+/// Whether the active WHEP session count has reached [`MAX_WHEP_SESSIONS`].
+#[cfg(feature = "webrtc")]
+fn whep_session_cap_reached(active: usize) -> bool {
+    active >= MAX_WHEP_SESSIONS
+}
+
+/// Errors from the WHEP media-plane methods, mapped to HTTP statuses by the
+/// control server.
+#[cfg(feature = "webrtc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhepError {
+    /// WHEP is not enabled on this plane.
+    Disabled,
+    /// The active session cap was reached.
+    SessionLimit,
+    /// The egress gate rejected the presented token.
+    Unauthorized,
+    /// The SDP offer was empty, non-UTF-8, or unparseable.
+    BadOffer(String),
+    /// No session with the presented id exists.
+    UnknownSession,
+    /// A trickled ICE candidate was rejected by the transport.
+    BadCandidate(String),
+    /// Any other transport/signaling failure.
+    Other(String),
+}
+
+#[cfg(feature = "webrtc")]
+impl std::fmt::Display for WhepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => write!(f, "WHEP is not enabled"),
+            Self::SessionLimit => write!(f, "too many active WHEP sessions"),
+            Self::Unauthorized => write!(f, "WHEP egress denied"),
+            Self::BadOffer(detail) => write!(f, "bad SDP offer: {detail}"),
+            Self::UnknownSession => write!(f, "no such WHEP session"),
+            Self::BadCandidate(detail) => write!(f, "bad ICE candidate: {detail}"),
+            Self::Other(detail) => write!(f, "{detail}"),
+        }
+    }
+}
+
+#[cfg(feature = "webrtc")]
+impl std::error::Error for WhepError {}
+
+/// One live WHEP session: the transport (dropped to stop str0m) and the pump
+/// task that streams media to the viewer.
+#[cfg(feature = "webrtc")]
+struct WhepSession {
+    transport: Arc<dyn DtlsSrtpTransport>,
+    pump: JoinHandle<()>,
+}
+
+/// WHEP state attached to an enabled plane.
+#[cfg(feature = "webrtc")]
+struct WhepState {
+    endpoint: WhepEndpoint,
+    /// Shared with each pump task so a finished session removes itself.
+    sessions: Arc<tokio::sync::Mutex<HashMap<String, WhepSession>>>,
+    bind_ip: IpAddr,
+    next_session: AtomicU64,
 }
 
 /// Spawn one RTSP egress/ingest server task under the plane's shared shutdown
@@ -211,6 +349,9 @@ pub struct MediaPlane {
     hls_dir: PathBuf,
     failed: Arc<AtomicBool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// WHEP egress state, present only when `[media].webrtc_enabled = true`.
+    #[cfg(feature = "webrtc")]
+    whep: Option<WhepState>,
 }
 
 impl MediaPlane {
@@ -255,6 +396,28 @@ impl MediaPlane {
             builder = builder.protocol(RtmpHandler::new(bind).with_tls(tls));
         }
         let engine = builder.build();
+
+        // WHEP is opt-in and requires the cargo feature. Validate before any
+        // listener is spawned so a misconfiguration is a clean startup error.
+        #[cfg(not(feature = "webrtc"))]
+        if config.webrtc_enabled {
+            webrtc_bind_ip(&config)?;
+            anyhow::bail!("[media] webrtc_enabled = true requires the `webrtc` cargo feature");
+        }
+        #[cfg(feature = "webrtc")]
+        let whep = if config.webrtc_enabled {
+            let bind_ip = webrtc_bind_ip(&config)?;
+            let playback: Arc<dyn PlaybackRegistry> = engine.clone();
+            let endpoint = WhepEndpoint::new(playback).with_gate(egress_gate(publish_secret));
+            Some(WhepState {
+                endpoint,
+                sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                bind_ip,
+                next_session: AtomicU64::new(1),
+            })
+        } else {
+            None
+        };
 
         let failed = Arc::new(AtomicBool::new(false));
         let mut tasks = Vec::new();
@@ -329,6 +492,8 @@ impl MediaPlane {
             hls_dir,
             failed,
             tasks: Mutex::new(tasks),
+            #[cfg(feature = "webrtc")]
+            whep,
         }))
     }
 
@@ -367,9 +532,150 @@ impl MediaPlane {
         MediaInfo::new(&self.config, token, agent_id, fallback_host, now_secs)
     }
 
+    /// Whether WHEP playback is enabled on this plane.
+    #[cfg(feature = "webrtc")]
+    pub fn webrtc_enabled(&self) -> bool {
+        self.whep.is_some()
+    }
+
+    /// Handle a WHEP `POST`: gate the request, negotiate via a fresh str0m
+    /// transport, start the pump, and return `(session_id, answer_sdp)`.
+    ///
+    /// `token` is the agent-scoped playback token validated at the HTTP layer;
+    /// it is also presented to arcly's [`EgressGate`] so the media plane itself
+    /// refuses a stream it was not authorized to serve. The caller must reject
+    /// an empty answer (the companion reports bind/negotiation failure as an
+    /// empty SDP string, not an error).
+    #[cfg(feature = "webrtc")]
+    pub async fn whep_offer(
+        &self,
+        agent: &str,
+        token: &str,
+        offer: &str,
+        peer: Option<SocketAddr>,
+    ) -> Result<(String, String), WhepError> {
+        let whep = self.whep.as_ref().ok_or(WhepError::Disabled)?;
+
+        // Fail fast at the cap; re-check atomically at insert below.
+        if whep_session_cap_reached(whep.sessions.lock().await.len()) {
+            return Err(WhepError::SessionLimit);
+        }
+
+        let transport: Arc<dyn DtlsSrtpTransport> = Arc::new(Str0mTransport::new(whep.bind_ip));
+        let (resource, answer) = whep
+            .endpoint
+            .accept_offer_gated(
+                offer,
+                stream_key(agent),
+                Some(token.to_string()),
+                peer,
+                transport.clone(),
+            )
+            .await
+            .map_err(|err| match err {
+                StreamError::Unauthorized(_) => WhepError::Unauthorized,
+                StreamError::Protocol { detail, .. } => WhepError::BadOffer(detail),
+                other => WhepError::Other(other.to_string()),
+            })?;
+
+        // The companion signals a bind/negotiation failure with an empty
+        // answer while returning `Ok`; turn that into a 400 at the route.
+        if answer.is_empty() {
+            return Err(WhepError::BadOffer(
+                "transport produced no SDP answer (offer rejected or UDP bind failed)".into(),
+            ));
+        }
+
+        let session_id = whep_session_id(whep.next_session.fetch_add(1, Ordering::Relaxed));
+        let sessions = whep.sessions.clone();
+        let cleanup_id = session_id.clone();
+        // The pump removes its own map entry when it ends. If it finished
+        // before the insert below (an offline stream), the insert sees a
+        // finished task and removes it immediately.
+        let pump = tokio::spawn(async move {
+            if let Err(err) = resource.pump().await {
+                warn!(session = %cleanup_id, error = %err, "WHEP egress pump ended with error");
+            }
+            sessions.lock().await.remove(&cleanup_id);
+        });
+
+        let mut sessions = whep.sessions.lock().await;
+        if whep_session_cap_reached(sessions.len()) {
+            pump.abort();
+            return Err(WhepError::SessionLimit);
+        }
+        sessions.insert(session_id.clone(), WhepSession { transport, pump });
+        if sessions
+            .get(&session_id)
+            .map(|session| session.pump.is_finished())
+            .unwrap_or(false)
+        {
+            sessions.remove(&session_id);
+        }
+        Ok((session_id, answer))
+    }
+
+    /// Apply a trickle-ICE `PATCH` fragment to an existing session. End-of-
+    /// candidates entries are ignored (the companion transport no-ops on them),
+    /// and each candidate is handed to the transport without the `candidate:`
+    /// prefix, which it re-adds.
+    #[cfg(feature = "webrtc")]
+    pub async fn whep_trickle(&self, session: &str, fragment: &str) -> Result<usize, WhepError> {
+        let whep = self.whep.as_ref().ok_or(WhepError::Disabled)?;
+        let transport = {
+            let sessions = whep.sessions.lock().await;
+            sessions
+                .get(session)
+                .map(|session| session.transport.clone())
+        }
+        .ok_or(WhepError::UnknownSession)?;
+
+        let mut added = 0usize;
+        for candidate in parse_trickle(fragment) {
+            if candidate.is_end_of_candidates() {
+                continue;
+            }
+            transport
+                .add_remote_candidate(&candidate.candidate)
+                .await
+                .map_err(|err| WhepError::BadCandidate(err.to_string()))?;
+            added += 1;
+        }
+        Ok(added)
+    }
+
+    /// Tear down one WHEP session: remove it, abort the pump, and drop the
+    /// transport (whose `Drop` cancels the str0m driver). Returns whether the
+    /// session existed.
+    #[cfg(feature = "webrtc")]
+    pub async fn whep_close(&self, session: &str) -> bool {
+        let Some(whep) = self.whep.as_ref() else {
+            return false;
+        };
+        let removed = whep.sessions.lock().await.remove(session);
+        match removed {
+            Some(session) => {
+                session.pump.abort();
+                drop(session.transport);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Await the protocol tasks after `shutdown` is cancelled. Bounded so a
     /// wedged task cannot hang process exit.
     pub async fn join(&self) {
+        // Drop every WHEP session first so its pump and str0m driver stop
+        // before the engine goes away.
+        #[cfg(feature = "webrtc")]
+        if let Some(whep) = self.whep.as_ref() {
+            let mut sessions = whep.sessions.lock().await;
+            for (_, session) in sessions.drain() {
+                session.pump.abort();
+                drop(session.transport);
+            }
+        }
         let tasks = {
             let mut guard = self
                 .tasks
@@ -694,6 +1000,22 @@ pub fn snapshot_url(base: Option<&str>, agent_id: &str, token: &str) -> String {
     }
 }
 
+/// Relative WHEP route path: `POST` here with an SDP offer, then `PATCH`/`DELETE`
+/// the returned `Location`. The token is the agent-scoped playback token in the
+/// path (a browser `fetch` cannot send an Authorization header for WebRTC).
+pub fn whep_route(agent_id: &str, token: &str) -> String {
+    format!("/media/whep/{agent_id}/{token}")
+}
+
+/// WHEP URL: absolute when `base` is set, otherwise the relative route path.
+pub fn whep_url(base: Option<&str>, agent_id: &str, token: &str) -> String {
+    let path = whep_route(agent_id, token);
+    match base.map(str::trim).filter(|base| !base.is_empty()) {
+        Some(base) => join_url(base, &path),
+        None => path,
+    }
+}
+
 /// Strip a port (and IPv6 brackets) from a `Host`/authority value.
 pub fn host_only(authority: &str) -> &str {
     let authority = authority.trim();
@@ -876,6 +1198,10 @@ pub struct MediaInfo {
     pub hls_url: String,
     pub rtsp_url: String,
     pub snapshot_url: String,
+    /// WHEP signaling URL when `[media].webrtc_enabled` is set in a build with
+    /// the `webrtc` feature. Absent (omitted from JSON) otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whep_url: Option<String>,
     pub audio: MediaAudio,
 }
 
@@ -897,6 +1223,11 @@ impl MediaInfo {
         let base = config.public_base_url.as_deref();
         let playback =
             mint_playback_token(token, agent_id, config.playback_token_ttl_secs, now_secs);
+        let whep_url = if config.webrtc_enabled && cfg!(feature = "webrtc") {
+            Some(whep_url(base, agent_id, &playback))
+        } else {
+            None
+        };
         Self {
             agent_id: agent_id.to_string(),
             hls_url: hls_url(base, agent_id, &playback, "index.m3u8"),
@@ -908,6 +1239,7 @@ impl MediaInfo {
                 &playback,
             ),
             snapshot_url: snapshot_url(base, agent_id, &playback),
+            whep_url,
             // HLS and RTSP both carry AAC from an RTMP publisher. RTSP ingest
             // still drops AAC; only egress is affected here.
             audio: MediaAudio {
@@ -946,6 +1278,8 @@ mod tests {
             public_rtmp_url: None,
             public_rtmps_url: None,
             playback_token_ttl_secs: 0,
+            webrtc_enabled: false,
+            webrtc_bind_ip: None,
         }
     }
 
@@ -967,6 +1301,15 @@ mod tests {
         parts.next().map(str::to_string)
     }
 
+    /// Extract the token from a WHEP URL (`/media/whep/<agent>/<token>`), which
+    /// may be absolute (`http://base/...`).
+    fn whep_token(url: &str) -> Option<String> {
+        let rest = url.split("/media/whep/").nth(1)?;
+        let mut parts = rest.splitn(2, '/');
+        let _agent = parts.next()?;
+        parts.next().map(str::to_string)
+    }
+
     #[cfg_attr(test, test)]
     fn media_config_defaults_are_off_and_safe() {
         let cfg = MediaConfig::default();
@@ -981,6 +1324,8 @@ mod tests {
         assert!(cfg.public_rtmp_url.is_none());
         assert!(cfg.public_rtmps_url.is_none());
         assert_eq!(cfg.playback_token_ttl_secs, 0);
+        assert!(!cfg.webrtc_enabled);
+        assert!(cfg.webrtc_bind_ip.is_none());
         let example = MediaConfig::example_toml();
         assert!(example.contains("# [media]"));
         assert!(example.contains("# enabled = false"));
@@ -989,6 +1334,8 @@ mod tests {
         assert!(example.contains("public_rtmps_url"));
         assert!(example.contains("public_rtmp_url"));
         assert!(example.contains("playback_token_ttl_secs"));
+        assert!(example.contains("webrtc_enabled"));
+        assert!(example.contains("webrtc_bind_ip"));
     }
 
     #[cfg_attr(test, test)]
@@ -1005,6 +1352,66 @@ rtmp_bind = "127.0.0.1:19350"
         assert_eq!(cfg.rtsp_bind, DEFAULT_RTSP_BIND);
         assert!(cfg.hls_dir.ends_with("screen-spy/hls"));
         assert_eq!(cfg.playback_token_ttl_secs, 0);
+        assert!(!cfg.webrtc_enabled);
+        assert!(cfg.webrtc_bind_ip.is_none());
+    }
+
+    /// `webrtc_enabled` without a reachable literal address must be a startup
+    /// error. Without the cargo feature it always is, naming the feature.
+    #[cfg_attr(test, test)]
+    fn webrtc_config_requires_the_feature_and_a_reachable_bind_ip() {
+        let mut cfg = config();
+        cfg.webrtc_enabled = true;
+
+        cfg.webrtc_bind_ip = None;
+        assert!(webrtc_bind_ip(&cfg).is_err(), "missing bind ip must fail");
+
+        cfg.webrtc_bind_ip = Some("0.0.0.0".into());
+        assert!(webrtc_bind_ip(&cfg).is_err(), "unspecified IPv4 must fail");
+        cfg.webrtc_bind_ip = Some("::".into());
+        assert!(webrtc_bind_ip(&cfg).is_err(), "unspecified IPv6 must fail");
+
+        cfg.webrtc_bind_ip = Some("not-an-address".into());
+        assert!(webrtc_bind_ip(&cfg).is_err(), "garbage must fail");
+
+        cfg.webrtc_bind_ip = Some("127.0.0.1".into());
+        #[cfg(feature = "webrtc")]
+        assert_eq!(webrtc_bind_ip(&cfg).unwrap(), IpAddr::from([127, 0, 0, 1]));
+        #[cfg(not(feature = "webrtc"))]
+        {
+            let err = webrtc_bind_ip(&cfg).unwrap_err().to_string();
+            assert!(
+                err.contains("webrtc") && err.contains("feature"),
+                "feature-off error must name the feature: {err}"
+            );
+        }
+
+        cfg.webrtc_bind_ip = Some("::1".into());
+        #[cfg(feature = "webrtc")]
+        assert_eq!(
+            webrtc_bind_ip(&cfg).unwrap(),
+            IpAddr::from(std::net::Ipv6Addr::LOCALHOST)
+        );
+    }
+
+    /// Session ids are lowercase hexadecimal and the cap trips at exactly 32.
+    #[cfg(feature = "webrtc")]
+    #[cfg_attr(test, test)]
+    fn whep_session_ids_and_cap_are_bounded() {
+        for n in [1u64, 15, 16, 255, 4096, u64::MAX] {
+            let id = whep_session_id(n);
+            assert!(!id.is_empty());
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "session id {id:?} is not lowercase hex"
+            );
+        }
+        assert_eq!(whep_session_id(1), "1");
+        assert_eq!(whep_session_id(255), "ff");
+        assert!(!whep_session_cap_reached(MAX_WHEP_SESSIONS - 1));
+        assert!(whep_session_cap_reached(MAX_WHEP_SESSIONS));
+        assert!(whep_session_cap_reached(MAX_WHEP_SESSIONS + 1));
     }
 
     #[cfg_attr(test, test)]
@@ -1313,6 +1720,56 @@ rtmp_bind = "127.0.0.1:19350"
             .verify(&playback_signing_key("cam"), &playback)
             .is_ok());
         assert_eq!(hls_token(&info.hls_url).as_deref(), Some(playback.as_str()));
+        assert!(
+            info.whep_url.is_none(),
+            "whep_url must be absent when webrtc is disabled"
+        );
+        let value = serde_json::to_value(&info).unwrap();
+        assert!(
+            value.get("whep_url").is_none(),
+            "disabled media info must not serialize a whep_url: {value}"
+        );
+    }
+
+    /// The WHEP URL embeds the same agent-scoped playback token as the other
+    /// viewer URLs, never the master token, and only exists in a webrtc build
+    /// with `webrtc_enabled`.
+    #[cfg(feature = "webrtc")]
+    #[cfg_attr(test, test)]
+    fn media_info_whep_url_carries_a_scoped_token_not_the_master() {
+        let mut cfg = config();
+        cfg.webrtc_enabled = true;
+        cfg.webrtc_bind_ip = Some("127.0.0.1".into());
+        cfg.public_base_url = Some("https://spy.example/".into());
+        let info = MediaInfo::new(&cfg, "master-secret", "cam", None, now_unix_secs());
+        let url = info.whep_url.clone().expect("whep_url should be present");
+        assert_eq!(
+            url,
+            format!(
+                "https://spy.example/media/whep/cam/{}",
+                whep_token(&url).unwrap()
+            )
+        );
+        assert!(url.starts_with("https://spy.example/media/whep/cam/"));
+        assert!(!url.contains("master-secret"), "master token leaked: {url}");
+        let token = whep_token(&url).expect("whep token");
+        assert!(TokenAuthenticator::new("master-secret")
+            .verify(&playback_signing_key("cam"), &token)
+            .is_ok());
+        assert!(TokenAuthenticator::new("master-secret")
+            .verify(&stream_key("cam"), &token)
+            .is_err());
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["whep_url"], url.as_str());
+
+        // Relative when no public origin is configured.
+        cfg.public_base_url = None;
+        let info = MediaInfo::new(&cfg, "master-secret", "cam", None, now_unix_secs());
+        assert!(info
+            .whep_url
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("/media/whep/cam/"));
     }
 
     #[cfg_attr(test, test)]
@@ -1734,6 +2191,8 @@ rtmp_bind = "127.0.0.1:19350"
                 public_rtmp_url: None,
                 public_rtmps_url: None,
                 playback_token_ttl_secs: 0,
+                webrtc_enabled: false,
+                webrtc_bind_ip: None,
             };
             let token = CancellationToken::new();
             let plane =
@@ -1756,6 +2215,10 @@ rtmp_bind = "127.0.0.1:19350"
             (
                 "media_config_parses_partial_table",
                 media_config_parses_partial_table,
+            ),
+            (
+                "webrtc_config_requires_the_feature_and_a_reachable_bind_ip",
+                webrtc_config_requires_the_feature_and_a_reachable_bind_ip,
             ),
             (
                 "agent_ids_are_one_safe_path_component",
@@ -1801,6 +2264,16 @@ rtmp_bind = "127.0.0.1:19350"
             (
                 "media_info_is_relative_without_public_origins",
                 media_info_is_relative_without_public_origins,
+            ),
+            #[cfg(feature = "webrtc")]
+            (
+                "whep_session_ids_and_cap_are_bounded",
+                whep_session_ids_and_cap_are_bounded,
+            ),
+            #[cfg(feature = "webrtc")]
+            (
+                "media_info_whep_url_carries_a_scoped_token_not_the_master",
+                media_info_whep_url_carries_a_scoped_token_not_the_master,
             ),
             (
                 "viewer_hls_and_snapshot_urls_carry_scoped_tokens_not_the_master",

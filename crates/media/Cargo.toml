@@ -36,7 +36,13 @@ arcly-stream = { version = "=0.8.3", features = [
     "auth-token",
     "ingest",
 ] }
+# Optional WHEP (WebRTC) egress: a real DTLS-SRTP/ICE transport over str0m.
+# Pinned exactly; the workspace [patch.crates-io] resolves its `arcly-stream`
+# requirement to the same vendored fork.
+arcly-stream-webrtc = { version = "=0.3.1", optional = true }
 
 [features]
 # Exposes the test functions to the single screen-spy-tests executable.
 test-support = []
+# Optional WHEP playback. Off by default; enabling it pulls str0m/aws-lc-rs.
+webrtc = ["arcly-stream/webrtc", "dep:arcly-stream-webrtc"]

@@ -32,6 +32,8 @@ use screen_spy_media::{
     hls_cache_control, hls_content_type, hls_file_path, valid_hls_file, valid_media_agent_id,
     verify_playback_token,
 };
+#[cfg(feature = "webrtc")]
+use screen_spy_media::{MediaPlane, WhepError};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 
@@ -58,7 +60,7 @@ pub fn build_router(hub: Arc<Hub>) -> Router {
         .route("/agents/{agent_id}/media/stop", post(stop_media))
         .route_layer(middleware::from_fn_with_state(hub.clone(), require_auth));
 
-    Router::new()
+    let router = Router::new()
         .route("/", get(index))
         .route("/health", get(health))
         .route("/ws", get(ui_ws))
@@ -68,8 +70,18 @@ pub fn build_router(hub: Arc<Hub>) -> Router {
         // sends the master token as `Authorization: Bearer`, while the URL the
         // server returns carries the agent's scoped playback token as `?token=`.
         .route("/api/agents/{agent_id}/snapshot", get(snapshot))
-        .nest("/api", api)
-        .with_state(hub)
+        .nest("/api", api);
+    // WHEP (WebRTC) signaling: agent-scoped playback token in the path, like
+    // HLS. The routes exist only in a `webrtc` build; a plane without WHEP
+    // enabled answers 503.
+    #[cfg(feature = "webrtc")]
+    let router = router
+        .route("/media/whep/{agent_id}/{token}", post(whep_offer_handler))
+        .route(
+            "/media/whep/{agent_id}/{token}/{session}",
+            axum::routing::patch(whep_trickle_handler).delete(whep_delete_handler),
+        );
+    router.with_state(hub)
 }
 
 async fn index() -> impl IntoResponse {
@@ -409,6 +421,138 @@ async fn hls_file(
                 "failed to read media file",
             )
         }
+    }
+}
+
+/// Shared WHEP route prelude: agent id shape, scoped playback token, plane
+/// present, and WHEP enabled on it. The token is deliberately checked before
+/// the plane so an unauthenticated request cannot probe whether media is up.
+#[cfg(feature = "webrtc")]
+async fn whep_plane(
+    hub: &Hub,
+    agent_id: &str,
+    token: &str,
+) -> Result<Arc<MediaPlane>, Box<Response>> {
+    if !valid_media_agent_id(agent_id) {
+        return Err(Box::new(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid media path",
+        )));
+    }
+    if !verify_playback_token(&hub.token, agent_id, token) {
+        return Err(Box::new(json_error(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid token",
+        )));
+    }
+    let Some(plane) = hub.media().cloned() else {
+        return Err(Box::new(json_error(
+            StatusCode::NOT_FOUND,
+            "live media is not available",
+        )));
+    };
+    if !plane.webrtc_enabled() {
+        return Err(Box::new(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "webrtc live playback is not enabled",
+        )));
+    }
+    Ok(plane)
+}
+
+/// Map a media-plane WHEP error to an HTTP response. Never echoes the SDP or
+/// the token; transport details are reduced to a short message.
+#[cfg(feature = "webrtc")]
+fn whep_error_response(err: WhepError) -> Response {
+    match err {
+        WhepError::Unauthorized => json_error(StatusCode::UNAUTHORIZED, "missing or invalid token"),
+        WhepError::BadOffer(_) => json_error(StatusCode::BAD_REQUEST, "invalid SDP offer"),
+        WhepError::BadCandidate(_) => json_error(StatusCode::BAD_REQUEST, "invalid ICE candidate"),
+        WhepError::UnknownSession => json_error(StatusCode::NOT_FOUND, "no such WHEP session"),
+        WhepError::SessionLimit => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many active WHEP sessions",
+        ),
+        WhepError::Disabled => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "webrtc live playback is not enabled",
+        ),
+        WhepError::Other(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "webrtc negotiation failed",
+        ),
+    }
+}
+
+/// WHEP `POST`: create a session from an SDP offer.
+#[cfg(feature = "webrtc")]
+async fn whep_offer_handler(
+    State(hub): State<Arc<Hub>>,
+    Path((agent_id, token)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let plane = match whep_plane(&hub, &agent_id, &token).await {
+        Ok(plane) => plane,
+        Err(response) => return *response,
+    };
+    let Ok(offer) = std::str::from_utf8(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid SDP offer");
+    };
+    // The server is served without `ConnectInfo`, so the peer address is not
+    // available here; arcly uses it only as a hint, not for authorization.
+    match plane.whep_offer(&agent_id, &token, offer, None).await {
+        Ok((session, answer)) => {
+            let location = format!("/media/whep/{agent_id}/{token}/{session}");
+            let mut response = Response::new(Body::from(answer));
+            *response.status_mut() = StatusCode::CREATED;
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/sdp"),
+            );
+            if let Ok(value) = HeaderValue::from_str(&location) {
+                headers.insert(header::LOCATION, value);
+            }
+            response
+        }
+        Err(err) => whep_error_response(err),
+    }
+}
+
+/// WHEP `PATCH`: apply a trickle-ICE candidate fragment.
+#[cfg(feature = "webrtc")]
+async fn whep_trickle_handler(
+    State(hub): State<Arc<Hub>>,
+    Path((agent_id, token, session)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    let plane = match whep_plane(&hub, &agent_id, &token).await {
+        Ok(plane) => plane,
+        Err(response) => return *response,
+    };
+    let Ok(fragment) = std::str::from_utf8(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid ICE candidate");
+    };
+    match plane.whep_trickle(&session, fragment).await {
+        Ok(added) => Json(serde_json::json!({"ok": true, "added": added})).into_response(),
+        Err(err) => whep_error_response(err),
+    }
+}
+
+/// WHEP `DELETE`: tear the session down and drop its transport.
+#[cfg(feature = "webrtc")]
+async fn whep_delete_handler(
+    State(hub): State<Arc<Hub>>,
+    Path((agent_id, token, session)): Path<(String, String, String)>,
+) -> Response {
+    let plane = match whep_plane(&hub, &agent_id, &token).await {
+        Ok(plane) => plane,
+        Err(response) => return *response,
+    };
+    if plane.whep_close(&session).await {
+        Json(serde_json::json!({"ok": true})).into_response()
+    } else {
+        json_error(StatusCode::NOT_FOUND, "no such WHEP session")
     }
 }
 

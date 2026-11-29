@@ -67,6 +67,75 @@ async fn start_server_with_hub(token: &str) -> (SocketAddr, Arc<Hub>) {
     (addr, hub)
 }
 
+/// Send one arbitrary HTTP request, returning `(status, head, body)`. Used by
+/// the WHEP routes, which need POST/PATCH/DELETE with an SDP or candidate body.
+#[cfg(feature = "webrtc")]
+async fn send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &str,
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let split = buf
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..split]).to_string();
+    let code = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    (code, head, buf[split..].to_vec())
+}
+
+/// A real (but ephemeral-bound) media plane for route tests that need a started
+/// plane. Returns the plane and the shutdown token; the caller cancels and
+/// joins it. No publisher or ffmpeg is involved.
+#[cfg(feature = "webrtc")]
+async fn started_plane(
+    webrtc: bool,
+) -> (
+    Arc<screen_spy_media::MediaPlane>,
+    tokio_util::sync::CancellationToken,
+) {
+    let dir = std::env::temp_dir().join(format!(
+        "screen-spy-whep-route-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ));
+    let config = MediaConfig {
+        enabled: true,
+        rtmp_bind: "127.0.0.1:0".into(),
+        rtsp_bind: "127.0.0.1:0".into(),
+        hls_dir: dir.clone(),
+        webrtc_enabled: webrtc,
+        webrtc_bind_ip: webrtc.then(|| "127.0.0.1".to_string()),
+        ..MediaConfig::default()
+    };
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let plane = screen_spy_media::MediaPlane::start(config, "secret", shutdown.clone(), None)
+        .expect("media plane start");
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(!plane.failed(), "media listeners failed to start");
+    (plane, shutdown)
+}
+
 async fn post(addr: SocketAddr, path: &str, body: Option<&str>) -> (u16, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let body = body.unwrap_or("");
@@ -399,6 +468,164 @@ async fn hls_route_enforces_token_and_strict_filenames_async() {
     assert_eq!(code, 200, "the master token must still authenticate /api");
 }
 
+/// WHEP auth negatives: invalid agent id, master/publish/other-agent tokens,
+/// and a valid token with no plane. None of the rejections may carry an SDP
+/// answer.
+#[cfg(feature = "webrtc")]
+#[cfg_attr(test, test)]
+fn whep_post_rejects_bad_agent_and_non_playback_tokens() {
+    block_on(whep_post_rejects_bad_agent_and_non_playback_tokens_async());
+}
+
+#[cfg(feature = "webrtc")]
+async fn whep_post_rejects_bad_agent_and_non_playback_tokens_async() {
+    let addr = start_server("secret").await;
+    let playback = mint_playback_token("secret", "cam", 0, 0);
+    let publish = mint_publish_token("secret", "cam", 9_999_999_999);
+    let other = mint_playback_token("secret", "other", 0, 0);
+    let offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
+
+    // The agent id is validated before any plane lookup.
+    let (code, _, _) = send(
+        addr,
+        "POST",
+        &format!("/media/whep/.hidden/{playback}"),
+        "application/sdp",
+        offer,
+    )
+    .await;
+    assert_eq!(code, 400, "invalid agent id must be rejected");
+
+    for token in ["secret", publish.as_str(), other.as_str(), "wrong"] {
+        let (code, head, body) = send(
+            addr,
+            "POST",
+            &format!("/media/whep/cam/{token}"),
+            "application/sdp",
+            offer,
+        )
+        .await;
+        assert_eq!(code, 401, "token {token:?} must be rejected");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("v=0\r\n"),
+            "401 response carried an SDP answer: {text}"
+        );
+        assert!(
+            !head
+                .to_ascii_lowercase()
+                .contains("content-type: application/sdp"),
+            "401 response must not advertise SDP: {head}"
+        );
+    }
+
+    // The right scoped token passes auth; with no plane the route is 404.
+    let (code, _, _) = send(
+        addr,
+        "POST",
+        &format!("/media/whep/cam/{playback}"),
+        "application/sdp",
+        offer,
+    )
+    .await;
+    assert_eq!(code, 404);
+}
+
+/// WHEP with a started plane: disabled -> 503, unknown session -> 404,
+/// malformed or empty offers -> 400 with the right token.
+#[cfg(feature = "webrtc")]
+#[cfg_attr(test, test)]
+fn whep_routes_report_disabled_unknown_sessions_and_bad_offers() {
+    block_on(whep_routes_report_disabled_unknown_sessions_and_bad_offers_async());
+}
+
+#[cfg(feature = "webrtc")]
+async fn whep_routes_report_disabled_unknown_sessions_and_bad_offers_async() {
+    let playback = mint_playback_token("secret", "cam", 0, 0);
+
+    // A started plane with WHEP disabled answers 503 and never starts a
+    // transport.
+    {
+        let (addr, hub) = start_server_with_hub("secret").await;
+        let (plane, shutdown) = started_plane(false).await;
+        assert!(hub.set_media(plane));
+        let (code, _, body) = send(
+            addr,
+            "POST",
+            &format!("/media/whep/cam/{playback}"),
+            "application/sdp",
+            "v=0\r\n",
+        )
+        .await;
+        assert_eq!(code, 503);
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not enabled"),
+            "unexpected error: {value}"
+        );
+        shutdown.cancel();
+    }
+
+    // A WHEP-enabled plane: bad offers and unknown sessions.
+    let (addr, hub) = start_server_with_hub("secret").await;
+    let (plane, shutdown) = started_plane(true).await;
+    assert!(hub.set_media(plane.clone()));
+
+    for offer in ["", "not an sdp offer", "v=0\r\n"] {
+        let (code, _, body) = send(
+            addr,
+            "POST",
+            &format!("/media/whep/cam/{playback}"),
+            "application/sdp",
+            offer,
+        )
+        .await;
+        assert_eq!(
+            code,
+            400,
+            "offer {offer:?} must be rejected, body {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // PATCH and DELETE for a session that was never created.
+    let (code, _, _) = send(
+        addr,
+        "PATCH",
+        &format!("/media/whep/cam/{playback}/deadbeef"),
+        "application/trickle-ice-sdpfrag",
+        "a=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n",
+    )
+    .await;
+    assert_eq!(code, 404);
+    let (code, _, _) = send(
+        addr,
+        "DELETE",
+        &format!("/media/whep/cam/{playback}/deadbeef"),
+        "application/sdp",
+        "",
+    )
+    .await;
+    assert_eq!(code, 404);
+
+    // Auth still comes first on PATCH/DELETE.
+    let (code, _, _) = send(
+        addr,
+        "DELETE",
+        "/media/whep/cam/secret/deadbeef",
+        "application/sdp",
+        "",
+    )
+    .await;
+    assert_eq!(code, 401);
+
+    shutdown.cancel();
+    plane.join().await;
+}
+
 #[cfg(feature = "test-support")]
 pub(crate) fn cases() -> Vec<(&'static str, fn())> {
     vec![
@@ -421,6 +648,16 @@ pub(crate) fn cases() -> Vec<(&'static str, fn())> {
         (
             "hls_route_enforces_token_and_strict_filenames",
             hls_route_enforces_token_and_strict_filenames,
+        ),
+        #[cfg(feature = "webrtc")]
+        (
+            "whep_post_rejects_bad_agent_and_non_playback_tokens",
+            whep_post_rejects_bad_agent_and_non_playback_tokens,
+        ),
+        #[cfg(feature = "webrtc")]
+        (
+            "whep_routes_report_disabled_unknown_sessions_and_bad_offers",
+            whep_routes_report_disabled_unknown_sessions_and_bad_offers,
         ),
     ]
 }
