@@ -571,7 +571,11 @@ if ! wait_hls "$HLS_DIR/live/$AGENT" 2 240; then
   finish
 fi
 
-HLS_BASE="https://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$SECRET"
+# The HLS route only accepts the agent's scoped playback token, never the
+# master token; mint it the same way the server does for `hls_url`.
+PLAYBACK=$("$SERVER_BIN" --config "$SERVER_CFG" --mint-playback-token "$AGENT" 2>>"$LOG")
+[ -n "$PLAYBACK" ] || abort_control "server printed no playback token for $AGENT"
+HLS_BASE="https://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$PLAYBACK"
 if fetch_hls mtls "$HLS_BASE" "$DL"; then
   record hls-https PASS "playlist and segments fetched over HTTPS with mTLS"
 else
@@ -758,7 +762,9 @@ START_BODY=$(curl_ca_only -X POST -H 'content-type: application/json' -d '{}' \
   "https://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/media/start?token=$SECRET")
 if [ "$(json_field "$START_BODY" data.media.active)" = true ] \
    && wait_hls "$HLS_DIR2/live/$AGENT" 2 240; then
-  HLS_BASE="https://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$SECRET"
+  PLAYBACK=$("$SERVER_BIN" --config "$SERVER_CFG_NONE" --mint-playback-token "$AGENT" 2>>"$LOG")
+  [ -n "$PLAYBACK" ] || abort_control "server printed no playback token for $AGENT"
+  HLS_BASE="https://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$PLAYBACK"
   if fetch_hls ca-only "$HLS_BASE" "$DL2"; then
     record ca-only-hls PASS "HLS playlist and segments fetched with CA only"
   else
@@ -918,8 +924,11 @@ if [ "$ONLINE" -ne 1 ]; then
 fi
 record opt-agent-wss PASS "agent connected over wss with CA only under optional"
 
-SNAP_CODE=$(curl_ca_only -o "$SNAP_OPT" -w '%{http_code}' \
-  "https://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot?token=$SECRET&max_width=320&quality=60")
+# The viewer-facing `?token=` only takes the agent's scoped playback token now;
+# the master token is the admin path and goes in the Authorization header.
+SNAP_CODE=$(curl_ca_only -H "Authorization: Bearer $SECRET" \
+  -o "$SNAP_OPT" -w '%{http_code}' \
+  "https://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot?max_width=320&quality=60")
 SNAP_RC=$?
 MAGIC=$(od -An -tx1 -N3 "$SNAP_OPT" 2>/dev/null | tr -d ' \n')
 if [ "$SNAP_RC" -eq 0 ] && [ "$SNAP_CODE" = 200 ] && [ "$MAGIC" = ffd8ff ]; then

@@ -375,9 +375,86 @@ if [ $? -eq 0 ]; then
   else
     record media-rtsp-url-no-secret FAIL "rtsp_url=[$RTSP_URL]"
   fi
+  # The HLS and snapshot URLs returned to a viewer also carry the scoped token.
+  INFO_HLS=$(json_field "$CAPTURE_OUT" hls_url)
+  INFO_SNAP=$(json_field "$CAPTURE_OUT" snapshot_url)
+  if printf '%s' "$INFO_HLS" | grep -q '/media/hls/' \
+     && ! printf '%s' "$INFO_HLS" | grep -qF "$SECRET" \
+     && printf '%s' "$INFO_SNAP" | grep -q 'snapshot?token=' \
+     && ! printf '%s' "$INFO_SNAP" | grep -qF "$SECRET"; then
+    record media-urls-no-secret PASS "hls_url and snapshot_url carry scoped tokens"
+  else
+    record media-urls-no-secret FAIL "hls=[$INFO_HLS] snapshot=[$INFO_SNAP]"
+  fi
 else
   RTSP_URL=""
   record media-rtsp-url-no-secret FAIL "GET /api/agents/$AGENT/media failed"
+  record media-urls-no-secret FAIL "GET /api/agents/$AGENT/media failed"
+fi
+
+# HLS and snapshot routes reject the master token, a publish token, and another
+# agent's playback token; only the agent's own playback token is accepted. This
+# gate has no connected agent, so a valid snapshot token passes auth and then
+# fails offline (not 401).
+capture "mint playback token" "$SERVER_BIN" --config "$CFG" --mint-playback-token "$AGENT"
+[ -n "$CAPTURE_OUT" ] || abort_control "server printed no playback token for $AGENT"
+PLAYBACK=$CAPTURE_OUT
+capture "mint publish token" "$SERVER_BIN" --config "$CFG" --mint-media-token "$AGENT"
+PUBLISH=$CAPTURE_OUT
+capture "mint playback token (other)" "$SERVER_BIN" --config "$CFG" --mint-playback-token "$AGENT-other"
+OTHER_PLAYBACK=$CAPTURE_OUT
+
+check_hls_rejected() {
+  local label=$1 token=$2
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$token/index.m3u8")
+  if [ "$code" = 401 ] || [ "$code" = 404 ]; then
+    record "hls-$label" PASS "rejected ($code)"
+  else
+    record "hls-$label" FAIL "expected 401/404, got $code"
+  fi
+}
+check_hls_rejected unauthenticated ""
+check_hls_rejected master-token "$SECRET"
+check_hls_rejected publish-token "$PUBLISH"
+check_hls_rejected other-agent "$OTHER_PLAYBACK"
+
+ROUTE_CODE=$(curl -s -o "$TMP/route-index.m3u8" -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$PLAYBACK/index.m3u8")
+if [ "$ROUTE_CODE" = 200 ] && head -n 1 "$TMP/route-index.m3u8" | grep -q '^#EXTM3U'; then
+  record hls-route PASS "HTTP 200, playback-token playlist"
+else
+  record hls-route FAIL "HTTP $ROUTE_CODE or playlist body invalid"
+fi
+
+SNAP_NONE=$(curl -s -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot")
+[ "$SNAP_NONE" = 401 ] \
+  && record snapshot-unauthenticated PASS "rejected (401)" \
+  || record snapshot-unauthenticated FAIL "expected 401, got $SNAP_NONE"
+
+check_snapshot_rejected() {
+  local label=$1 token=$2
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot?token=$token")
+  if [ "$code" = 401 ]; then
+    record "snapshot-$label" PASS "rejected (401)"
+  else
+    record "snapshot-$label" FAIL "expected 401, got $code"
+  fi
+}
+check_snapshot_rejected master-token "$SECRET"
+check_snapshot_rejected publish-token "$PUBLISH"
+check_snapshot_rejected other-agent "$OTHER_PLAYBACK"
+
+SNAP_OK=$(curl -s -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot?token=$PLAYBACK")
+if [ "$SNAP_OK" != 401 ]; then
+  record snapshot-playback-token PASS "accepted by auth (HTTP $SNAP_OK)"
+else
+  record snapshot-playback-token FAIL "valid playback token was rejected (401)"
 fi
 
 # Plaintext RTSP egress still serves the RTMPS-published stream to ffmpeg.

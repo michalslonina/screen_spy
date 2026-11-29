@@ -561,6 +561,100 @@ else
   record get-stream-uri-no-secret PASS "GetStreamUri returned an agent-scoped token"
 fi
 
+# ─────────────────────── GetSnapshotUri carries a playback token ────────────
+
+GET_SNAP_URI="$TMP/get-snapshot-uri.xml"
+cat >"$GET_SNAP_URI" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope"
+  xmlns:trt="http://www.onvif.org/ver10/media/wsdl">
+  <env:Header/><env:Body>
+    <trt:GetSnapshotUri><trt:ProfileToken>$AGENT</trt:ProfileToken></trt:GetSnapshotUri>
+  </env:Body>
+</env:Envelope>
+EOF
+
+SNAP_URI_RESP="$TMP/snapshot-uri-resp.xml"
+SNAP_URI_CODE=$(curl -sS --max-time 10 -o "$SNAP_URI_RESP" -w '%{http_code}' -X POST \
+  -H 'content-type: application/soap+xml; charset=utf-8' \
+  -u "$AGENT:$SECRET" \
+  --data-binary @"$GET_SNAP_URI" \
+  "http://127.0.0.1:$ONVIF_PORT/onvif/media_service")
+SNAP_URI=$(python3 -c '
+import re, sys
+text = open(sys.argv[1]).read()
+m = re.search(r"<tt:Uri>(.*?)</tt:Uri>", text)
+print(m.group(1) if m else "")
+' "$SNAP_URI_RESP")
+if [ "$SNAP_URI_CODE" = 200 ] && printf '%s' "$SNAP_URI" | grep -q 'snapshot?token=' \
+   && ! printf '%s' "$SNAP_URI" | grep -qF "$SECRET"; then
+  record get-snapshot-uri-no-secret PASS "GetSnapshotUri returned a scoped token"
+else
+  record get-snapshot-uri-no-secret FAIL "HTTP $SNAP_URI_CODE uri=[$SNAP_URI]"
+fi
+
+# The snapshot URI must return a real JPEG. Without [media].public_base_url the
+# URI is relative to the control plane, so prefix the HTTP port when needed.
+SNAP_ABS="$SNAP_URI"
+case "$SNAP_URI" in
+  http://*|https://*) ;;
+  *) SNAP_ABS="http://127.0.0.1:$HTTP_PORT$SNAP_URI" ;;
+esac
+SNAP_IMG="$TMP/onvif-snapshot.jpg"
+SNAP_IMG_CODE=$(curl -s -o "$SNAP_IMG" -w '%{http_code}' "$SNAP_ABS")
+SNAP_IMG_MAGIC=$(head -c 2 "$SNAP_IMG" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+if [ "$SNAP_IMG_CODE" = 200 ] && [ "$SNAP_IMG_MAGIC" = "ffd8" ]; then
+  record onvif-snapshot PASS "GetSnapshotUri returns a JPEG"
+else
+  record onvif-snapshot FAIL "HTTP $SNAP_IMG_CODE magic=$SNAP_IMG_MAGIC"
+fi
+
+# Viewer-facing snapshot rejects the master token and no token.
+SNAP_NONE=$(curl -s -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot")
+[ "$SNAP_NONE" = 401 ] \
+  && record snapshot-unauthenticated PASS "rejected (401)" \
+  || record snapshot-unauthenticated FAIL "expected 401, got $SNAP_NONE"
+SNAP_MASTER=$(curl -s -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/snapshot?token=$SECRET")
+[ "$SNAP_MASTER" = 401 ] \
+  && record snapshot-master-token PASS "rejected (401)" \
+  || record snapshot-master-token FAIL "expected 401, got $SNAP_MASTER"
+
+# HLS route rejects the master token, a publish token, and another agent's
+# playback token; only the agent's own playback token is accepted.
+capture "mint playback token" "$SERVER_BIN" --config "$SERVER_CFG" --mint-playback-token "$AGENT"
+[ -n "$CAPTURE_OUT" ] || abort_control "server printed no playback token for $AGENT"
+PLAYBACK=$CAPTURE_OUT
+capture "mint playback token (other)" "$SERVER_BIN" --config "$SERVER_CFG" --mint-playback-token "$AGENT-other"
+OTHER_PLAYBACK=$CAPTURE_OUT
+capture "mint publish token" "$SERVER_BIN" --config "$SERVER_CFG" --mint-media-token "$AGENT"
+PUBLISH=$CAPTURE_OUT
+
+check_hls_rejected() {
+  local label=$1 token=$2
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$token/index.m3u8")
+  if [ "$code" = 401 ] || [ "$code" = 404 ]; then
+    record "hls-$label" PASS "rejected ($code)"
+  else
+    record "hls-$label" FAIL "expected 401/404, got $code"
+  fi
+}
+check_hls_rejected unauthenticated ""
+check_hls_rejected master-token "$SECRET"
+check_hls_rejected publish-token "$PUBLISH"
+check_hls_rejected other-agent "$OTHER_PLAYBACK"
+
+ROUTE_CODE=$(curl -s -o "$TMP/route-index.m3u8" -w '%{http_code}' \
+  "http://127.0.0.1:$HTTP_PORT/media/hls/$AGENT/$PLAYBACK/index.m3u8")
+if [ "$ROUTE_CODE" = 200 ] && head -n 1 "$TMP/route-index.m3u8" | grep -q '^#EXTM3U'; then
+  record hls-route PASS "HTTP 200, playback-token playlist"
+else
+  record hls-route FAIL "HTTP $ROUTE_CODE or playlist body invalid"
+fi
+
 # ──────────────────── RTSP DESCRIBE gate (no SDP) ───────────────────────────
 # The agent is still publishing here, so a DESCRIBE resolves to a live stream.
 # An unauthenticated and a wrong-token DESCRIBE must each return 401 with the

@@ -731,7 +731,7 @@ fn https_health_agents_with_and_without_client_identity() {
         "expected a TLS error, got: {error}"
     );
     assert!(
-        !error.contains("401"),
+        !error.contains("HTTP 401") && !error.contains("unauthorized"),
         "a TLS failure is not a 401: {error}"
     );
     assert!(

@@ -319,9 +319,10 @@ ffmpeg -re -i input.mp4 -c:v libx264 -c:a aac -f flv \
 
 Playback:
 
-- HLS: `https://SERVER:8787/media/hls/AGENT_ID/PUBLISH_TOKEN/index.m3u8`
+- HLS: `https://SERVER:8787/media/hls/AGENT_ID/PLAYBACK_TOKEN/index.m3u8`
   (H.264 + AAC). The token is in the path because media players cannot send an
-  `Authorization` header; treat the URL as a secret.
+  `Authorization` header; it is the agent-scoped playback token, never the
+  master token, and the URL must be treated as a secret.
 - RTSP: `rtsp://AGENT_ID:TOKEN@SERVER:8554/live/AGENT_ID` (H.264 + AAC when
   the publisher sends audio). The URLs the server returns carry a signed,
   agent-scoped playback token as the Basic-auth password (username is the agent
@@ -343,8 +344,10 @@ Playback:
 - `GET /api/agents/{id}/media` (auth) returns `hls_url`, `rtsp_url`,
   `snapshot_url`, explicit `audio: {hls: true, rtsp: true}` flags, and the
   agent's current `media_status` (active, fps, frames_sent, last_error; never a
-  URL). `hls_url` embeds the server token (media elements cannot send auth);
-  `rtsp_url` embeds the signed, agent-scoped playback token.
+  URL). `hls_url` embeds the signed, agent-scoped playback token in the path
+  (media elements cannot send auth), `snapshot_url` carries it as `?token=`,
+  and `rtsp_url` embeds it as Basic userinfo — none of them carries the master
+  token.
 
 An agent with ffmpeg on `PATH` can publish without a manual publisher. With
 `[media].enabled = true` on the server:
@@ -367,10 +370,10 @@ Starting the same settings twice is idempotent; changing them restarts ffmpeg.
 With `public_base_url` / `public_rtsp_url` set, URLs are absolute; otherwise
 the API returns a relative HLS path and derives the RTSP host from the request.
 Ports 1935/8554 and the HLS route serve live media — firewall them to the
-LAN/VPN. HLS playback embeds the server token in the path (browser media
-elements cannot send auth); RTSP playback uses a signed, agent-scoped token as
-Basic-auth userinfo (password, or the username alone) with `?token=` as a
-fallback, enforced on DESCRIBE, SETUP, and PLAY. The master server token still
+LAN/VPN. HLS playback embeds the signed, agent-scoped playback token in the
+path (browser media elements cannot send auth); RTSP playback uses the same
+token as Basic-auth userinfo (password, or the username alone) with `?token=` as
+a fallback, enforced on DESCRIBE, SETUP, and PLAY. The master server token still
 plays as an admin/back-compat credential but is never embedded in a URL the
 server returns.
 

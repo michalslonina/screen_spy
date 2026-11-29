@@ -9,8 +9,9 @@ One ONVIF **device** represents the whole server. Each connected agent is one
 pair: username is the agent id, password is the server token. The token is
 never logged. `GetStreamUri` returns the media plane's RTSP URL, whose Basic
 userinfo carries a signed, agent-scoped playback token rather than the server
-token; `GetSnapshotUri` still carries the server token in the `?token=` query
-(the same URL forms the media plane already emits).
+token; `GetSnapshotUri` returns the control-plane snapshot endpoint with the
+same signed, agent-scoped playback token in the `?token=` query (the same URL
+forms the media plane already emits).
 
 ## Configuration
 
@@ -72,10 +73,14 @@ still works as an admin/back-compat credential. The URL stays plaintext
 `rtsp://` even when `[media].rtsps_bind` is set, because Home Assistant's ONVIF
 integration decodes with ffmpeg, which has no `rtsps` protocol; see
 [docs/media-tls.md](media-tls.md). `GetSnapshotUri`
-returns the control-plane snapshot endpoint with the token in the query:
-`http://<server>:8787/api/agents/<agent>/snapshot?token=<token>`. An unknown
-profile token is a SOAP fault (`ter:InvalidArgVal`), as is an unsupported
-operation (`ter:ActionNotSupported`).
+returns the control-plane snapshot endpoint with the agent's signed, scoped
+playback token in the query (never the master token):
+`http://<server>:8787/api/agents/<agent>/snapshot?token=<playback-token>`.
+That snapshot endpoint accepts the scoped playback token in `?token=`; the
+master server token is rejected there (the admin CLI path presents it as
+`Authorization: Bearer` instead). An unknown profile token is a SOAP fault
+(`ter:InvalidArgVal`), as is an unsupported operation
+(`ter:ActionNotSupported`).
 
 ## Authentication
 
