@@ -340,7 +340,7 @@ Playback:
   expires it that many seconds after minting (re-copy the URL), and revoking a
   non-expiring token means rotating the server token. The vendored arcly-stream
   fork carries the AAC track as RFC 3640 AAC-hbr over TCP-interleaved or UDP
-  transport; RTSP *ingest* still drops AAC.
+  transport on both egress and ANNOUNCE ingest.
 - `GET /api/agents/{id}/media` (auth) returns `hls_url`, `rtsp_url`,
   `snapshot_url`, explicit `audio: {hls: true, rtsp: true}` flags, and the
   agent's current `media_status` (active, fps, frames_sent, last_error; never a
@@ -506,10 +506,13 @@ RTSP URL ffprobe reads as exactly one H.264 and one AAC.
 - VP9 trades some compression efficiency versus AV1 for WebM-native playback
   and an all-royalty-free stack.
 - Live view is JPEG/PCM; only the archive uses VP9/Opus.
-- RTSP live egress carries H.264 + AAC when the publisher sends audio; RTSP
-  *ingest* still drops AAC. HLS carries AAC when the publisher sends it.
-- HLS segment numbering restarts at `seg0.ts` after a publisher reconnect;
-  players should reload the playlist rather than assume a monotonic sequence.
+- RTSP live egress and RTSP ANNOUNCE ingest both carry H.264 + AAC when the
+  publisher sends audio (TCP-interleaved or UDP). An AAC access unit larger than
+  8191 bytes cannot be represented in an RFC 3640 AAC-hbr packet and is dropped
+  with a warning; AUs up to that size are fragmented to the MTU.
+- HLS segment numbering and `#EXT-X-MEDIA-SEQUENCE` continue past the highest
+  segment already on disk, so a publisher reconnect or server restart does not
+  reuse a segment URI.
 - The Home Assistant MQTT camera is still-image only; HLS/RTSP live cameras are
   not exposed through MQTT. The browser live view is WebSocket JPEG/PCM. The
   `[onvif]` device exposes live RTSP to ONVIF clients but no ONVIF events
