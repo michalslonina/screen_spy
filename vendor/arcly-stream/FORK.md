@@ -9,18 +9,19 @@
 ## Local changes
 
 All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`,
-`src/protocol/rtmp/mod.rs`, `src/protocol/mod.rs`, `src/codec/av1.rs`, and
-`Cargo.toml`.
+`src/protocol/rtsp/sdp.rs`, `src/packager/`, `src/protocol/rtmp/mod.rs`,
+`src/protocol/mod.rs`, `src/codec/av1.rs`, and `Cargo.toml`.
 
 1. `src/protocol/rtp.rs`: new `AacPacketizer` (RFC 3640 AAC-hbr egress) plus a
-   `MAX_AAC_AU_SIZE` constant. It carries one raw AAC access unit per RTP
-   packet: a 16-bit `AU-headers-length` of 16, one 16-bit AU-header
-   (`sizelength=13` size, `indexlength=3` index 0), then the raw AU. The marker
-   bit is set, the sequence number advances per packet, packet buffers are
-   recycled like `RtpPacketizer::packetize_into`, and AUs larger than 8191 bytes
-   are skipped (the 13-bit size field cannot represent them). Includes unit
-   tests for header bytes, sequence, marker, timestamp, round-trip through
-   `AacDepacketizer`, and oversized-AU handling.
+   `MAX_AAC_AU_SIZE` constant. It carries a raw AAC access unit in a 16-bit
+   `AU-headers-length` of 16, a 16-bit AU-header (`sizelength=13` size,
+   `indexlength=3` index 0), then AU bytes. The marker bit is set on the packet
+   completing the AU, the sequence number advances per packet, packet buffers
+   are recycled like `RtpPacketizer::packetize_into`, and AUs are fragmented
+   across packets to the MTU (item 10); AUs larger than 8191 bytes are skipped
+   (the 13-bit size field cannot represent them). Includes unit tests for header
+   bytes, sequence, marker, timestamp, round-trip through `AacDepacketizer`, and
+   oversized-AU handling.
 
 2. `src/protocol/rtsp/egress.rs`: RTSP **audio egress** (H.264/H.265 + AAC).
 
@@ -108,3 +109,34 @@ All changes are in `src/protocol/rtp.rs`, `src/protocol/rtsp/egress.rs`,
    memory of the workspace test build. `[lib] doctest = false` likewise drops
    ~30 doc-example compile+link steps; the workspace's own crates already set
    it.
+
+9. `src/protocol/rtsp/{sdp,egress}.rs`: **RTSP ingest audio (AAC)**.
+   `a=fmtp config=<hex>` is hex-decoded into `MediaDescription::aac_config`
+   (`Sdp::audio_config()`, `Sdp::audio_clock_rate()`). A publisher's audio
+   `SETUP` is accepted when its ANNOUNCE SDP announced AAC; the playback-registry
+   check still gates a player (404 without a cached AAC config). At RECORD the
+   SDP AudioSpecificConfig is published as an AAC CONFIG frame before any AU, so
+   the MPEG-TS/HLS packager can ADTS-wrap raw AUs. TCP-interleaved audio is
+   demuxed on the negotiated channel, UDP audio gets its own RTP socket, and
+   `RtpClock` converts the SDP clock rate to monotonic milliseconds (32-bit
+   unwrap; out-of-order packets clamp). An audio SETUP that reuses the video
+   interleaved channel is refused with 461 instead of silently shadowing video.
+
+10. `src/protocol/rtp.rs`: **AAC RTP fragmentation and reassembly**.
+    `AacPacketizer::try_packetize_into` fragments an AU to the negotiated MTU as
+    RFC 3640 §3.2.3.1: every packet repeats the whole-AU size in its AU-header,
+    shares the timestamp, takes consecutive sequence numbers, and only the last
+    sets the marker. An AU over 8191 bytes cannot be fragmented (the AU-header
+    names the whole AU) and returns `PacketizeError::AuTooLarge`;
+    `packetize_into` remains a wrapper that drops it. `AacDepacketizer::push_packet`
+    is the stateful inverse: it reassembles fragments and drops the partial AU
+    on a size/timestamp/sequence mismatch or loss.
+
+11. `src/packager/{mod,engine,playlist}.rs`: **HLS start sequence**.
+    `HlsSegmenter::with_start_seq` / `SegmentEngine::with_start_seq` number
+    segments from a seed; `HlsPlaylist::with_start_seq` seeds
+    `#EXT-X-MEDIA-SEQUENCE`, and `push` never moves it backwards. `new()`
+    delegates with 0, so upstream behavior is unchanged. The media supervisor
+    scans `live/<agent>/` for `segN.ts` at each spawn and seeds past the highest
+    (capped at 1e9) so segment URIs and the media sequence survive a publisher
+    reconnect or process restart.
