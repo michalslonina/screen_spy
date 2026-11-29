@@ -30,10 +30,14 @@ POS_MP4="$TMP/positive.mp4"
 ROUTE_PLAYLIST="$TMP/route-index.m3u8"
 PUB_LOG="$TMP/publisher.log"
 PUB_LOG_B="$TMP/publisher-b.log"
+PUB_LOG_C="$TMP/publisher-c.log"
+PUB_LOG_D="$TMP/publisher-d.log"
 
 SERVER_PID=""
 PUB_PID=""
 PUB_PID_B=""
+PUB_PID_C=""
+PUB_PID_D=""
 GATE_FAIL=0
 
 declare -a ORDER=()
@@ -86,6 +90,8 @@ cleanup() {
   set +e
   [ -n "$PUB_PID" ] && kill -TERM "$PUB_PID" 2>/dev/null
   [ -n "$PUB_PID_B" ] && kill -TERM "$PUB_PID_B" 2>/dev/null
+  [ -n "$PUB_PID_C" ] && kill -TERM "$PUB_PID_C" 2>/dev/null
+  [ -n "$PUB_PID_D" ] && kill -TERM "$PUB_PID_D" 2>/dev/null
   if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
     kill -KILL "$SERVER_PID" 2>/dev/null
   fi
@@ -258,6 +264,8 @@ done
 
 AGENT="med-$$"
 AGENT_B="med-b-$$"
+AGENT_C="med-c-$$"
+AGENT_D="med-d-$$"
 SECRET="e2e-secret-$$"
 mkdir -p "$HLS_DIR"
 
@@ -308,6 +316,16 @@ capture "mint publish token for agent B" "$BIN" --config "$CFG" --mint-media-tok
 [ -n "$CAPTURE_OUT" ] || abort_control "server printed no publish token for $AGENT_B"
 TOKEN_B=$CAPTURE_OUT
 printf '=== publish token B: %s\n' "$TOKEN_B" >>"$LOG"
+
+capture "mint publish token for agent C (RTSP)" "$BIN" --config "$CFG" --mint-media-token "$AGENT_C"
+[ -n "$CAPTURE_OUT" ] || abort_control "server printed no publish token for $AGENT_C"
+TOKEN_C=$CAPTURE_OUT
+printf '=== publish token C: %s\n' "$TOKEN_C" >>"$LOG"
+
+capture "mint publish token for agent D (RTSP/UDP)" "$BIN" --config "$CFG" --mint-media-token "$AGENT_D"
+[ -n "$CAPTURE_OUT" ] || abort_control "server printed no publish token for $AGENT_D"
+TOKEN_D=$CAPTURE_OUT
+printf '=== publish token D: %s\n' "$TOKEN_D" >>"$LOG"
 
 # ─────────────────────────── RTMP -> HLS (H.264+AAC) ────────────────────────
 
@@ -617,6 +635,111 @@ else
   record rtsp-cross-agent FAIL "agent B not live or no returned URL"
 fi
 
+# ───────────────────── RTSP ingest -> HLS (H.264+AAC) ───────────────────────
+
+# Known-negative control: a real ffmpeg RTSP ANNOUNCE/SETUP/RECORD publisher
+# with a wrong publish token must be rejected at RECORD, so it exits nonzero
+# and produces no HLS. This proves the positive leg below is not vacuous.
+ffmpeg -hide_banner -loglevel warning -re \
+  -f lavfi -i "testsrc2=size=320x180:rate=15" \
+  -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
+  -t 5 \
+  -c:v libx264 -preset ultrafast -tune zerolatency -g 30 -pix_fmt yuv420p \
+  -c:a aac -b:a 96k -ar 48000 -ac 2 \
+  -f rtsp -rtsp_transport tcp \
+  "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT_C?token=wrong-publish-token" \
+  >"$PUB_LOG_C" 2>&1
+BAD_RTSP_RC=$?
+BAD_SEGS=$(find "$HLS_DIR/live/$AGENT_C" -maxdepth 1 -type f -name 'seg*.ts' 2>/dev/null | wc -l)
+if [ "$BAD_RTSP_RC" -ne 0 ] && [ "$BAD_SEGS" -eq 0 ]; then
+  record control-negative-rtsp-publish PASS "wrong publish token rejected (ffmpeg rc=$BAD_RTSP_RC)"
+else
+  abort_control "RTSP publish with a wrong token was not rejected (rc=$BAD_RTSP_RC, segs=$BAD_SEGS)"
+fi
+
+# Positive: a real ffmpeg RTSP/TCP publisher with H.264+AAC must publish end to
+# end and HLS must carry exactly one H.264 and one AAC stream.
+ffmpeg -hide_banner -loglevel warning -re \
+  -f lavfi -i "testsrc2=size=640x360:rate=30" \
+  -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
+  -t 40 \
+  -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -pix_fmt yuv420p \
+  -c:a aac -b:a 128k -ar 48000 -ac 2 \
+  -f rtsp -rtsp_transport tcp \
+  "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT_C?token=$TOKEN_C" \
+  >"$PUB_LOG_C" 2>&1 &
+PUB_PID_C=$!
+printf '=== %s :: rtsp publisher pid %d\n' "$(date -Is)" "$PUB_PID_C" >>"$LOG"
+
+if ! wait_hls "$HLS_DIR/live/$AGENT_C" 2 120; then
+  record rtsp-ingest FAIL "no playlist/2 segments in 30 s"
+  record rtsp-ingest-video FAIL "no HLS output"
+  record rtsp-ingest-audio FAIL "no HLS output"
+else
+  RTSP_SEGS=$(find "$HLS_DIR/live/$AGENT_C" -maxdepth 1 -type f -name 'seg*.ts' | wc -l)
+  record rtsp-ingest PASS "$RTSP_SEGS segments under live/$AGENT_C"
+
+  capture "rtsp-ingest hls ffprobe streams" timeout 15 \
+    ffprobe -v error -allowed_extensions ALL \
+    -i "$HLS_DIR/live/$AGENT_C/index.m3u8" \
+    -show_entries stream=codec_type,codec_name -of json
+  if [ $? -ne 0 ]; then
+    record rtsp-ingest-video FAIL "ffprobe failed on the playlist"
+    record rtsp-ingest-audio FAIL "ffprobe failed on the playlist"
+  else
+    RTSP_CODECS=$(codecs_of_json "$CAPTURE_OUT")
+    printf 'rtsp-ingest codecs: %s\n' "$RTSP_CODECS" >>"$LOG"
+    [ "$(printf '%s\n' "$RTSP_CODECS" | grep -o 'video:h264' | wc -l)" -eq 1 ] \
+      && record rtsp-ingest-video PASS "exactly one video:h264" \
+      || record rtsp-ingest-video FAIL "want one video:h264, saw [$RTSP_CODECS]"
+    [ "$(printf '%s\n' "$RTSP_CODECS" | grep -o 'audio:aac' | wc -l)" -eq 1 ] \
+      && record rtsp-ingest-audio PASS "exactly one audio:aac" \
+      || record rtsp-ingest-audio FAIL "want one audio:aac, saw [$RTSP_CODECS]"
+  fi
+fi
+
+# UDP leg: a real ffmpeg RTSP/UDP publisher with H.264+AAC exercises the
+# separate audio RTP socket in record_udp (the only functional coverage of that
+# branch). HLS must again carry exactly one H.264 and one AAC stream.
+ffmpeg -hide_banner -loglevel warning -re \
+  -f lavfi -i "testsrc2=size=640x360:rate=30" \
+  -f lavfi -i "sine=frequency=1000:sample_rate=48000" \
+  -t 40 \
+  -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -pix_fmt yuv420p \
+  -c:a aac -b:a 128k -ar 48000 -ac 2 \
+  -f rtsp -rtsp_transport udp \
+  "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT_D?token=$TOKEN_D" \
+  >"$PUB_LOG_D" 2>&1 &
+PUB_PID_D=$!
+printf '=== %s :: rtsp/udp publisher pid %d\n' "$(date -Is)" "$PUB_PID_D" >>"$LOG"
+
+if ! wait_hls "$HLS_DIR/live/$AGENT_D" 2 120; then
+  record rtsp-ingest-udp FAIL "no playlist/2 segments in 30 s"
+  record rtsp-ingest-udp-video FAIL "no HLS output"
+  record rtsp-ingest-udp-audio FAIL "no HLS output"
+else
+  RTSP_UDP_SEGS=$(find "$HLS_DIR/live/$AGENT_D" -maxdepth 1 -type f -name 'seg*.ts' | wc -l)
+  record rtsp-ingest-udp PASS "$RTSP_UDP_SEGS segments under live/$AGENT_D"
+
+  capture "rtsp-ingest-udp hls ffprobe streams" timeout 15 \
+    ffprobe -v error -allowed_extensions ALL \
+    -i "$HLS_DIR/live/$AGENT_D/index.m3u8" \
+    -show_entries stream=codec_type,codec_name -of json
+  if [ $? -ne 0 ]; then
+    record rtsp-ingest-udp-video FAIL "ffprobe failed on the playlist"
+    record rtsp-ingest-udp-audio FAIL "ffprobe failed on the playlist"
+  else
+    RTSP_UDP_CODECS=$(codecs_of_json "$CAPTURE_OUT")
+    printf 'rtsp-ingest-udp codecs: %s\n' "$RTSP_UDP_CODECS" >>"$LOG"
+    [ "$(printf '%s\n' "$RTSP_UDP_CODECS" | grep -o 'video:h264' | wc -l)" -eq 1 ] \
+      && record rtsp-ingest-udp-video PASS "exactly one video:h264" \
+      || record rtsp-ingest-udp-video FAIL "want one video:h264, saw [$RTSP_UDP_CODECS]"
+    [ "$(printf '%s\n' "$RTSP_UDP_CODECS" | grep -o 'audio:aac' | wc -l)" -eq 1 ] \
+      && record rtsp-ingest-udp-audio PASS "exactly one audio:aac" \
+      || record rtsp-ingest-udp-audio FAIL "want one audio:aac, saw [$RTSP_UDP_CODECS]"
+  fi
+fi
+
 # Media info endpoint advertises both HLS and RTSP audio capability.
 capture "media info" curl -fsS \
   "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/media?token=$SECRET"
@@ -664,7 +787,7 @@ if [ -r "/proc/$SERVER_PID/stat" ]; then
   RSS_KB=$(awk '/^VmRSS:/ { print $2 }' "/proc/$SERVER_PID/status")
   CPU_PCT=$(awk -v a="$T0" -v b="$T1" -v t="$TICKS" \
     'BEGIN { printf "%.1f", (b - a) * 100 / t }')
-  record_info resources INFO "RSS ${RSS_KB:-?} kB, CPU ${CPU_PCT}% (1 s, two publishers)"
+  record_info resources INFO "RSS ${RSS_KB:-?} kB, CPU ${CPU_PCT}% (1 s, four publishers)"
 else
   record_info resources UNKNOWN "server exited before sampling"
 fi
@@ -694,14 +817,21 @@ stop_pid "$PUB_PID"
 PUB_PID=""
 stop_pid "$PUB_PID_B"
 PUB_PID_B=""
+stop_pid "$PUB_PID_C"
+PUB_PID_C=""
+stop_pid "$PUB_PID_D"
+PUB_PID_D=""
 sleep 0.5
 ORPHANS=$(pgrep -af "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT" 2>/dev/null || true)
 ORPHANS_B=$(pgrep -af "rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT_B" 2>/dev/null || true)
-if [ -z "$ORPHANS" ] && [ -z "$ORPHANS_B" ]; then
+ORPHANS_C=$(pgrep -af "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT_C" 2>/dev/null || true)
+ORPHANS_D=$(pgrep -af "rtsp://127.0.0.1:$RTSP_PORT/live/$AGENT_D" 2>/dev/null || true)
+if [ -z "$ORPHANS" ] && [ -z "$ORPHANS_B" ] && [ -z "$ORPHANS_C" ] && [ -z "$ORPHANS_D" ]; then
   record no-orphans PASS "no publisher ffmpeg left behind"
 else
-  printf 'orphans:\n%s\n%s\n' "$ORPHANS" "$ORPHANS_B" >>"$LOG"
-  record no-orphans FAIL "$(printf '%s\n%s' "$ORPHANS" "$ORPHANS_B" | head -n 1)"
+  printf 'orphans:\n%s\n%s\n%s\n%s\n' "$ORPHANS" "$ORPHANS_B" "$ORPHANS_C" "$ORPHANS_D" >>"$LOG"
+  record no-orphans FAIL \
+    "$(printf '%s\n%s\n%s\n%s' "$ORPHANS" "$ORPHANS_B" "$ORPHANS_C" "$ORPHANS_D" | head -n 1)"
 fi
 
 finish

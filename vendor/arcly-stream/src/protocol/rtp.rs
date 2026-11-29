@@ -175,6 +175,18 @@ pub enum DepacketizeError {
     Unsupported(u8),
 }
 
+/// A partially reassembled AAC access unit carried across several RTP packets
+/// (RFC 3640 §3.2.3.1).
+#[derive(Debug, Clone)]
+struct AacFragment {
+    timestamp: u32,
+    /// The size of the **whole** AU, which every fragment's AU-header repeats.
+    size: usize,
+    /// Sequence number of the most recently accepted fragment.
+    last_seq: u16,
+    data: Vec<u8>,
+}
+
 /// Depacketizes RFC 3640 AAC-hbr RTP payloads into raw AAC access units.
 ///
 /// The common RTSP/SDP profile for AAC (`mode=AAC-hbr`, `sizelength=13`,
@@ -183,12 +195,19 @@ pub enum DepacketizeError {
 /// 3-bit index), followed by the access units concatenated. One RTP packet may
 /// carry several AAC frames; [`push`](Self::push) returns each as a separate
 /// raw (ADTS-less) [`bytes::Bytes`].
-#[derive(Debug, Clone, Copy, Default)]
+///
+/// [`push_packet`](Self::push_packet) is the stateful entry point for a live
+/// stream: it also reassembles an access unit split over several RTP packets,
+/// emitting it only on the marker packet once the declared number of bytes has
+/// arrived. [`push`](Self::push) stays stateless for single-packet callers.
+#[derive(Debug, Clone, Default)]
 pub struct AacDepacketizer {
     /// Bits per AU-header `size` field (13 for AAC-hbr).
     size_length: u8,
     /// Bits per AU-header `index`/`index-delta` field (3 for AAC-hbr).
     index_length: u8,
+    /// The AU currently being reassembled from fragments, if any.
+    fragment: Option<AacFragment>,
 }
 
 impl AacDepacketizer {
@@ -198,6 +217,7 @@ impl AacDepacketizer {
         Self {
             size_length: 13,
             index_length: 3,
+            fragment: None,
         }
     }
 
@@ -206,11 +226,13 @@ impl AacDepacketizer {
         Self {
             size_length,
             index_length,
+            fragment: None,
         }
     }
 
-    /// Split one RTP AAC-hbr payload into its constituent access units.
-    pub fn push(&self, payload: &[u8]) -> Result<Vec<Bytes>, DepacketizeError> {
+    /// Parse the AU-header section of one payload, returning the data offset and
+    /// the declared size of each AU it names.
+    fn parse_headers(&self, payload: &[u8]) -> Result<(usize, Vec<usize>), DepacketizeError> {
         if payload.len() < 2 {
             return Err(DepacketizeError::Truncated);
         }
@@ -229,8 +251,7 @@ impl AacDepacketizer {
         let headers = payload
             .get(2..2 + header_bytes)
             .ok_or(DepacketizeError::Truncated)?;
-        let mut data_off = 2 + header_bytes;
-        let mut out = Vec::with_capacity(au_count);
+        let mut sizes = Vec::with_capacity(au_count);
         for i in 0..au_count {
             // Each AU-header is `au_header_bits` wide; for AAC-hbr that is 16
             // bits, so the size is the top `size_length` bits of a 2-byte field.
@@ -240,6 +261,18 @@ impl AacDepacketizer {
                 .get(byte..byte + 2)
                 .ok_or(DepacketizeError::Truncated)?;
             let size = (u16::from_be_bytes([hdr[0], hdr[1]]) >> (16 - self.size_length)) as usize;
+            sizes.push(size);
+        }
+        Ok((2 + header_bytes, sizes))
+    }
+
+    /// Split one RTP AAC-hbr payload into its constituent access units. This is
+    /// the stateless single-packet form; a payload carrying only one fragment of
+    /// a larger AU is rejected as truncated.
+    pub fn push(&self, payload: &[u8]) -> Result<Vec<Bytes>, DepacketizeError> {
+        let (mut data_off, sizes) = self.parse_headers(payload)?;
+        let mut out = Vec::with_capacity(sizes.len());
+        for size in sizes {
             let end = data_off + size;
             let au = payload
                 .get(data_off..end)
@@ -249,68 +282,200 @@ impl AacDepacketizer {
         }
         Ok(out)
     }
+
+    /// Feed one RTP packet's AAC payload, reassembling an AU fragmented across
+    /// several packets (RFC 3640 §3.2.3.1). Returns the AUs completed by this
+    /// packet: usually empty, the whole AU on the marker packet, or possibly
+    /// several when one packet carries multiple complete AUs.
+    ///
+    /// A fragment is accumulated only while its timestamp, declared size, and
+    /// RTP sequence number advance consistently with the partial AU already
+    /// buffered. On any mismatch or loss the partial AU is discarded rather than
+    /// emitted corrupt, and a fully reassembled AU is emitted only on the marker
+    /// with exactly the declared number of bytes (and never larger than
+    /// [`MAX_AAC_AU_SIZE`]).
+    pub fn push_packet(
+        &mut self,
+        payload: &[u8],
+        marker: bool,
+        timestamp: u32,
+        sequence: u16,
+    ) -> Result<Vec<Bytes>, DepacketizeError> {
+        let (data_off, sizes) = self.parse_headers(payload)?;
+        let data = &payload[data_off..];
+
+        // A single AU-header whose declared (whole-AU) size exceeds the bytes in
+        // this packet is one fragment. Every fragment repeats the full size.
+        if sizes.len() == 1 && data.len() < sizes[0] {
+            let size = sizes[0];
+            if size > MAX_AAC_AU_SIZE {
+                self.fragment = None;
+                return Ok(Vec::new());
+            }
+            let continues = self.fragment.as_ref().is_some_and(|f| {
+                f.timestamp == timestamp && f.size == size && sequence == f.last_seq.wrapping_add(1)
+            });
+            if !continues {
+                self.fragment = None;
+            }
+            let frag = self.fragment.get_or_insert_with(|| AacFragment {
+                timestamp,
+                size,
+                last_seq: sequence,
+                data: Vec::with_capacity(size),
+            });
+            frag.last_seq = sequence;
+            frag.data.extend_from_slice(data);
+            if frag.data.len() > size {
+                // More bytes than the declared AU: the sender lied or we joined
+                // mid-stream; drop rather than emit a corrupt AU.
+                self.fragment = None;
+                return Ok(Vec::new());
+            }
+            if !marker {
+                return Ok(Vec::new());
+            }
+            let frag = self.fragment.take().expect("fragment just inserted");
+            // Marker with a short buffer means a fragment was lost.
+            return Ok(if frag.data.len() == size {
+                vec![Bytes::from(frag.data)]
+            } else {
+                Vec::new()
+            });
+        }
+
+        // One or more complete AUs: a partial fragment cannot be completed.
+        self.fragment = None;
+        if sizes.iter().any(|&size| size > MAX_AAC_AU_SIZE) {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(sizes.len());
+        let mut off = data_off;
+        for size in sizes {
+            let end = off + size;
+            let au = payload.get(off..end).ok_or(DepacketizeError::Truncated)?;
+            out.push(Bytes::copy_from_slice(au));
+            off = end;
+        }
+        Ok(out)
+    }
 }
 
 /// Maximum AAC access-unit size representable by the 13-bit `sizelength` field
-/// of an AAC-hbr AU-header.
+/// of an AAC-hbr AU-header (RFC 3640 §3.3.6). An AAC frame larger than this
+/// cannot be carried at all: it cannot be fragmented, because the AU-size field
+/// of every fragment names the **whole** AU.
 pub const MAX_AAC_AU_SIZE: usize = 8191;
+
+/// Why an AAC access unit could not be packetized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PacketizeError {
+    /// The AU exceeds the AAC-hbr maximum frame size and is unrepresentable.
+    #[error("AAC access unit of {size} bytes exceeds the AAC-hbr maximum of {max}")]
+    AuTooLarge {
+        /// The offending access-unit size, in bytes.
+        size: usize,
+        /// The largest representable size ([`MAX_AAC_AU_SIZE`]).
+        max: usize,
+    },
+}
 
 /// Packetizes raw (ADTS-less) AAC access units into RFC 3640 AAC-hbr RTP
 /// payloads — the egress inverse of [`AacDepacketizer`].
 ///
-/// Each call carries exactly **one** access unit per RTP packet, matching the
-/// profile the depacketizer and the `sizelength=13;indexlength=3` SDP `fmtp`
-/// describe: a 16-bit **AU-headers-length** field (`16`, in bits), one 16-bit
-/// AU-header (13-bit size, 3-bit index `0`), then the raw access unit. No
-/// fragmentation is performed: an AU larger than [`MAX_AAC_AU_SIZE`] cannot be
-/// represented by the 13-bit size field and is skipped rather than truncated.
+/// The profile matches the `sizelength=13;indexlength=3` SDP `fmtp`: a 16-bit
+/// **AU-headers-length** field (`16`, in bits), one 16-bit AU-header (13-bit
+/// size, 3-bit index `0`), then raw access-unit bytes. An AU that fits one
+/// packet is sent whole. A larger one (up to [`MAX_AAC_AU_SIZE`]) is split per
+/// RFC 3640 §3.2.3.1: every fragment repeats the **full** AU size in its
+/// AU-header, keeps the same timestamp, takes the next sequence number, and only
+/// the last fragment sets the marker bit. An AU over [`MAX_AAC_AU_SIZE`] cannot
+/// be represented and makes [`try_packetize_into`](Self::try_packetize_into)
+/// fail loudly.
 #[derive(Debug, Clone)]
 pub struct AacPacketizer {
     payload_type: u8,
     ssrc: u32,
+    /// The maximum RTP packet size to produce; larger AUs are fragmented to fit.
+    mtu: usize,
     sequence: u16,
 }
 
 impl AacPacketizer {
-    /// An AAC-hbr packetizer for `payload_type`/`ssrc`. `mtu` is accepted for
-    /// symmetry with the other packetizers but unused: one AU per packet means
-    /// no MTU-driven fragmentation, and the 13-bit size field bounds the payload.
-    pub fn new(payload_type: u8, ssrc: u32, _mtu: usize) -> Self {
+    /// An AAC-hbr packetizer for `payload_type`/`ssrc`, fragmenting AUs so each
+    /// RTP packet stays within `mtu` bytes (including the 12-byte RTP header and
+    /// the 4-byte AU-header section).
+    pub fn new(payload_type: u8, ssrc: u32, mtu: usize) -> Self {
         Self {
             payload_type,
             ssrc,
+            mtu,
             sequence: 0,
         }
     }
 
     /// Packetize one raw AAC access unit at `timestamp` (in the audio clock,
-    /// typically the sample rate) into a single RTP packet, appended to `out`
-    /// (recycling a buffer it already holds). The marker bit is set, since this
-    /// packet completes the access unit. Oversized AUs are skipped.
-    pub fn packetize_into(&mut self, au: &[u8], timestamp: u32, out: &mut Vec<Vec<u8>>) {
-        // Reclaim the caller's buffers for reuse; leave `out` empty if we skip.
+    /// typically the sample rate) into one or more RTP packets, replacing `out`
+    /// (whose buffers are recycled). The marker bit is set only on the final
+    /// fragment.
+    ///
+    /// Fails with [`PacketizeError::AuTooLarge`] — emitting nothing — when the
+    /// AU exceeds [`MAX_AAC_AU_SIZE`]; no standards-compliant fragmentation can
+    /// carry it.
+    pub fn try_packetize_into(
+        &mut self,
+        au: &[u8],
+        timestamp: u32,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), PacketizeError> {
+        // Reclaim the caller's buffers for reuse; leave `out` empty on failure.
         let mut recycle = std::mem::take(out);
         if au.len() > MAX_AAC_AU_SIZE {
-            return;
+            return Err(PacketizeError::AuTooLarge {
+                size: au.len(),
+                max: MAX_AAC_AU_SIZE,
+            });
         }
-        let mut pkt = recycle.pop().unwrap_or_default();
-        pkt.clear();
-        write_rtp_header(
-            &mut pkt,
-            self.payload_type,
-            true,
-            self.sequence,
-            timestamp,
-            self.ssrc,
-        );
-        self.sequence = self.sequence.wrapping_add(1);
-        // AU-headers-length = 16 bits (one 16-bit AU-header).
-        pkt.extend_from_slice(&16u16.to_be_bytes());
-        // AU-header: 13-bit size, 3-bit index (0). The top 13 bits carry size.
+        // Per-fragment payload budget: RTP header (12) + AU-headers-length (2) +
+        // one AU-header (2). Keep at least one byte so tiny MTUs still progress.
+        let per_fragment = self.mtu.saturating_sub(12 + 2 + 2).max(1);
+        // The AU-header names the WHOLE AU on every fragment (RFC 3640 §3.2.1.1).
         let au_header = ((au.len() as u16) & 0x1FFF) << 3;
-        pkt.extend_from_slice(&au_header.to_be_bytes());
-        pkt.extend_from_slice(au);
-        out.push(pkt);
+        let mut offset = 0;
+        loop {
+            let end = (offset + per_fragment).min(au.len());
+            let last = end == au.len();
+            let mut pkt = recycle.pop().unwrap_or_default();
+            pkt.clear();
+            write_rtp_header(
+                &mut pkt,
+                self.payload_type,
+                last,
+                self.sequence,
+                timestamp,
+                self.ssrc,
+            );
+            self.sequence = self.sequence.wrapping_add(1);
+            // AU-headers-length = 16 bits (one 16-bit AU-header).
+            pkt.extend_from_slice(&16u16.to_be_bytes());
+            pkt.extend_from_slice(&au_header.to_be_bytes());
+            pkt.extend_from_slice(&au[offset..end]);
+            out.push(pkt);
+            offset = end;
+            if last {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compatibility wrapper around [`try_packetize_into`](Self::try_packetize_into)
+    /// for callers that cannot surface the error. An oversized AU is still
+    /// skipped (nothing is appended); prefer the `try_` form so the drop is
+    /// logged or counted.
+    pub fn packetize_into(&mut self, au: &[u8], timestamp: u32, out: &mut Vec<Vec<u8>>) {
+        let _ = self.try_packetize_into(au, timestamp, out);
     }
 }
 
@@ -1546,6 +1711,188 @@ mod tests {
         assert_eq!(out.len(), 1);
         let h = RtpHeader::parse(&out[0]).unwrap();
         assert_eq!(h.sequence, 0, "skipped AU does not consume a sequence");
+    }
+
+    fn aac_au(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Split an AU into RTP packets at `mtu`, returning them.
+    fn fragmented_packets(au: &[u8], mtu: usize, timestamp: u32) -> Vec<Vec<u8>> {
+        let mut pkt = AacPacketizer::new(97, 9, mtu);
+        let mut out = Vec::new();
+        pkt.try_packetize_into(au, timestamp, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn aac_packetizer_fragments_au_to_mtu() {
+        let au = aac_au(4000);
+        let packets = fragmented_packets(&au, 1200, 96_000);
+        let per = 1200 - 16;
+        assert_eq!(
+            packets.len(),
+            4000usize.div_ceil(per),
+            "MTU drives splitting"
+        );
+        assert!(packets.len() > 1);
+
+        let mut reassembled = Vec::new();
+        for (i, bytes) in packets.iter().enumerate() {
+            let h = RtpHeader::parse(bytes).unwrap();
+            assert_eq!(h.timestamp, 96_000, "every fragment shares the timestamp");
+            assert_eq!(h.sequence, i as u16, "sequence is consecutive");
+            assert_eq!(h.marker, i == packets.len() - 1, "marker only on the last");
+            assert!(bytes.len() <= 1200, "packet stays within the MTU");
+            let payload = &bytes[h.payload_offset..];
+            assert_eq!(&payload[0..2], &[0x00, 0x10], "AU-headers-length = 16");
+            // Every fragment repeats the FULL AU size in its AU-header.
+            let declared = u16::from_be_bytes([payload[2], payload[3]]) >> 3;
+            assert_eq!(declared as usize, au.len());
+            reassembled.extend_from_slice(&payload[4..]);
+        }
+        assert_eq!(reassembled, au);
+    }
+
+    #[test]
+    fn aac_packetizer_fragments_max_size_au_without_overflow() {
+        let au = aac_au(MAX_AAC_AU_SIZE);
+        let packets = fragmented_packets(&au, 1400, 0);
+        assert!(packets.len() > 1);
+        for p in &packets {
+            assert!(p.len() <= 1400);
+        }
+        // And it reassembles back to exactly the AU.
+        let mut d = AacDepacketizer::new();
+        let mut got = Vec::new();
+        for p in &packets {
+            let h = RtpHeader::parse(p).unwrap();
+            got.extend(
+                d.push_packet(&p[h.payload_offset..], h.marker, h.timestamp, h.sequence)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(&got[0][..], &au[..]);
+    }
+
+    #[test]
+    fn aac_packetizer_rejects_au_over_max_and_emits_nothing() {
+        let mut pkt = AacPacketizer::new(97, 1, 1200);
+        let mut out = Vec::new();
+        assert_eq!(
+            pkt.try_packetize_into(&aac_au(MAX_AAC_AU_SIZE + 1), 0, &mut out),
+            Err(PacketizeError::AuTooLarge {
+                size: MAX_AAC_AU_SIZE + 1,
+                max: MAX_AAC_AU_SIZE,
+            })
+        );
+        assert!(out.is_empty(), "an unrepresentable AU emits nothing");
+        assert_eq!(
+            pkt.try_packetize_into(&aac_au(9000), 0, &mut out),
+            Err(PacketizeError::AuTooLarge {
+                size: 9000,
+                max: MAX_AAC_AU_SIZE,
+            })
+        );
+        assert!(out.is_empty());
+        // A rejected AU does not consume a sequence number.
+        pkt.try_packetize_into(&[7], 1, &mut out).unwrap();
+        assert_eq!(RtpHeader::parse(&out[0]).unwrap().sequence, 0);
+    }
+
+    #[test]
+    fn aac_depacketizer_reassembles_fragmented_au() {
+        let au = aac_au(3000);
+        let packets = fragmented_packets(&au, 900, 48_000);
+        assert!(packets.len() > 1);
+        let mut d = AacDepacketizer::new();
+        let mut emitted = Vec::new();
+        for (i, pkt) in packets.iter().enumerate() {
+            let h = RtpHeader::parse(pkt).unwrap();
+            let aus = d
+                .push_packet(&pkt[h.payload_offset..], h.marker, h.timestamp, h.sequence)
+                .unwrap();
+            if i + 1 < packets.len() {
+                assert!(aus.is_empty(), "nothing is emitted before the marker");
+            }
+            emitted.extend(aus);
+        }
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(&emitted[0][..], &au[..]);
+    }
+
+    #[test]
+    fn aac_depacketizer_discards_au_with_a_lost_fragment() {
+        let au = aac_au(3000);
+        let packets = fragmented_packets(&au, 900, 48_000);
+        let mut d = AacDepacketizer::new();
+        let mut emitted = Vec::new();
+        for (i, pkt) in packets.iter().enumerate() {
+            if i == 1 {
+                continue; // simulate a lost fragment
+            }
+            let h = RtpHeader::parse(pkt).unwrap();
+            emitted.extend(
+                d.push_packet(&pkt[h.payload_offset..], h.marker, h.timestamp, h.sequence)
+                    .unwrap(),
+            );
+        }
+        assert!(
+            emitted.is_empty(),
+            "a partial AU must be discarded on loss, not emitted corrupt"
+        );
+    }
+
+    #[test]
+    fn aac_depacketizer_discards_on_fragment_timestamp_mismatch() {
+        let au = aac_au(2000); // two fragments at mtu 1200
+        let packets = fragmented_packets(&au, 1200, 100);
+        assert_eq!(packets.len(), 2);
+        let mut d = AacDepacketizer::new();
+        let mut emitted = Vec::new();
+        for (i, pkt) in packets.iter().enumerate() {
+            let h = RtpHeader::parse(pkt).unwrap();
+            let ts = if i == 0 { 100 } else { 200 }; // second fragment disagrees
+            emitted.extend(
+                d.push_packet(&pkt[h.payload_offset..], h.marker, ts, h.sequence)
+                    .unwrap(),
+            );
+        }
+        assert!(emitted.is_empty(), "mismatched fragments are not joined");
+    }
+
+    #[test]
+    fn aac_depacketizer_discards_fragment_with_declared_size_over_max() {
+        // One AU-header declaring 9000 bytes with only a fragment of data.
+        let mut p = Vec::new();
+        p.extend_from_slice(&16u16.to_be_bytes());
+        p.extend_from_slice(&(((9000u16) & 0x1FFF) << 3).to_be_bytes());
+        p.extend_from_slice(&[1, 2, 3]);
+        let mut d = AacDepacketizer::new();
+        // 9000 does not fit 13 bits, so it decodes as 808; make the declared size
+        // over the cap directly with a 16-bit size field instead.
+        let mut d2 = AacDepacketizer::with_lengths(16, 0);
+        let mut p2 = Vec::new();
+        p2.extend_from_slice(&16u16.to_be_bytes());
+        p2.extend_from_slice(&(9000u16).to_be_bytes());
+        p2.extend_from_slice(&[1, 2, 3]);
+        assert!(d2.push_packet(&p2, false, 0, 0).unwrap().is_empty());
+        assert!(d.push_packet(&p, false, 0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn aac_depacketizer_push_packet_emits_complete_multi_au_packet() {
+        let mut p = Vec::new();
+        p.extend_from_slice(&32u16.to_be_bytes());
+        p.extend_from_slice(&((3u16) << 3).to_be_bytes());
+        p.extend_from_slice(&((2u16) << 3).to_be_bytes());
+        p.extend_from_slice(&[0xA1, 0xA2, 0xA3, 0xB1, 0xB2]);
+        let mut d = AacDepacketizer::new();
+        let aus = d.push_packet(&p, true, 4800, 0).unwrap();
+        assert_eq!(aus.len(), 2);
+        assert_eq!(&aus[0][..], &[0xA1, 0xA2, 0xA3]);
+        assert_eq!(&aus[1][..], &[0xB1, 0xB2]);
     }
 
     #[test]
