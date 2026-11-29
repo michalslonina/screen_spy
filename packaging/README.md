@@ -84,3 +84,8 @@ compiles and stages once, then `deb`/`rpm`/`portable` repackage the trees and
 `verify` installs each artifact in a clean container; a tag push attaches the
 artifacts to a GitHub Release, a `workflow_dispatch` run leaves them as workflow
 artifacts.
+
+`packaging/verify-package.sh` runs one leg per (format, image): install, run
+each `--version`, assert the shipped modes/owners and that plain `remove` keeps
+config and data while `purge` keeps the data and drops the conffile, and print
+the measured glibc floor per binary (server/CLI 2.34, agent 2.39).
