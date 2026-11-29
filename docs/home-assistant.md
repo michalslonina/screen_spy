@@ -43,6 +43,13 @@ What the add-on does that a manual install does not:
 - Writes `/data/server.toml` and `/data/token` as `0600`; both survive add-on
   updates and are captured by Home Assistant snapshots. The token is never
   logged.
+- Declares `hassio_api: true` (to ask the Supervisor which interface is the
+  LAN one, so the default public URLs are right) and `homeassistant_api: true`
+  (to reach Core at `http://supervisor/core/api/...` with
+  `Authorization: Bearer $SUPERVISOR_TOKEN`; that proxy resolves only inside an
+  add-on container). Both are *permissions*, so granting or removing one needs
+  an add-on update with a new `version` in the add-on repository — a restart
+  alone does not apply it.
 
 Options map to the `[media]`/`[mqtt]` keys above: `token`, `http_port`,
 `log_level`, `mqtt_enabled`, `snapshot_interval`, `media_enabled`,
@@ -199,6 +206,37 @@ That yields two separate devices, `Screen Spy Weronika` and
 `screen-spy/weronika-t570/state` and `screen-spy/benjamin-x260/set/paused`.
 Changing `display_name` renames the device in Home Assistant; changing
 `agent_id` creates a new device.
+
+### Capture needs an X11 session on GNOME
+
+The agent grabs frames with `xcap`, which on Linux goes through X11. On a
+**Wayland** GNOME session there is no usable path:
+
+- The Wayland/monitor paths land in `org.gnome.Shell.Screenshot` or the
+  Screenshot portal, which asks a human at the machine to approve *every*
+  grab. The capture thread blocks on the dialog, so the tile shows nothing
+  while a prompt the child never sees is waiting.
+- Xwayland is not a fallback: it only contains X11 clients, so a grab of it is
+  a blank (or wallpaper-only) screen.
+
+So a GNOME host must be logged into an **Xorg** session (`WaylandEnable=false`
+in `/etc/gdm3/custom.conf`, or "GNOME on Xorg" / "Pop on Xorg" picked at the
+login screen, which GDM then remembers). Verify with
+`echo $XDG_SESSION_TYPE` — `x11` works, `wayland` does not. Monitor
+enumeration always goes through xcb/randr even on Wayland, so `--list-monitors`
+also needs `DISPLAY` and `XAUTHORITY` set; a missing one shows up as
+`Connection closed, error during parsing display string`.
+
+A systemd **user** unit should force the X11 environment regardless of what
+the session exports, because a stale `WAYLAND_DISPLAY` silently selects the
+blocked path:
+
+```ini
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
+ExecStart=/usr/bin/env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE \
+  %h/.local/bin/screen-spy-agent --config %h/.config/screen-spy/agent.toml
+```
 
 ## Entities
 
