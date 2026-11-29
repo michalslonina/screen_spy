@@ -341,13 +341,23 @@ Playback:
   non-expiring token means rotating the server token. The vendored arcly-stream
   fork carries the AAC track as RFC 3640 AAC-hbr over TCP-interleaved or UDP
   transport on both egress and ANNOUNCE ingest.
+- WHEP (WebRTC): `https://SERVER:8787/media/whep/AGENT_ID/PLAYBACK_TOKEN`,
+  video only (H.264; the source AAC audio is not transcoded to Opus). Optional
+  and off by default: build with `--features screen-spy-server/webrtc`, then set
+  `[media].webrtc_enabled = true` and `[media].webrtc_bind_ip` to an address a
+  viewer can reach; the server advertises that host as its ICE candidate and
+  binds one ephemeral UDP port per session, so open the ephemeral UDP range to
+  viewers. Signaling is `POST` (SDP offer, 201 + `Location`), `PATCH` (trickle
+  ICE), and `DELETE`. The same agent-scoped playback token is enforced; the
+  master token, a publish token, and another agent's playback token are all
+  rejected with 401 and no SDP answer.
 - `GET /api/agents/{id}/media` (auth) returns `hls_url`, `rtsp_url`,
-  `snapshot_url`, explicit `audio: {hls: true, rtsp: true}` flags, and the
-  agent's current `media_status` (active, fps, frames_sent, last_error; never a
-  URL). `hls_url` embeds the signed, agent-scoped playback token in the path
-  (media elements cannot send auth), `snapshot_url` carries it as `?token=`,
-  and `rtsp_url` embeds it as Basic userinfo — none of them carries the master
-  token.
+  `snapshot_url`, `whep_url` (only with WHEP enabled), explicit `audio: {hls:
+  true, rtsp: true}` flags, and the agent's current `media_status` (active, fps,
+  frames_sent, last_error; never a URL). `hls_url` and `whep_url` embed the
+  signed, agent-scoped playback token in the path (media elements cannot send
+  auth), `snapshot_url` carries it as `?token=`, and `rtsp_url` embeds it as
+  Basic userinfo — none of them carries the master token.
 
 An agent with ffmpeg on `PATH` can publish without a manual publisher. With
 `[media].enabled = true` on the server:
@@ -529,5 +539,10 @@ RTSP URL ffprobe reads as exactly one H.264 and one AAC.
   invalid certificate — or terminate TLS for those consumers.
 - RTSPS cannot be decoded by ffmpeg or Home Assistant (ffmpeg has no `rtsps`
   protocol); it is for VLC and other RTSP-over-TLS players.
+- WHEP is video-only and optional (the `webrtc` build feature). It is validated
+  against a str0m viewer, not a browser, and it has no STUN/TURN:
+  `webrtc_bind_ip` must be directly reachable by the viewer, and the per-session
+  UDP port is ephemeral. Treat it as LAN/VPN playback, not internet-facing NAT
+  traversal.
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

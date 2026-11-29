@@ -8,7 +8,8 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 prefix=${PREFIX:-$HOME/.local}
 config_dir=${XDG_CONFIG_HOME:-$HOME/.config}
 
-cargo build --release --manifest-path "$root/Cargo.toml"
+cargo build --release --manifest-path "$root/Cargo.toml" \
+    --features screen-spy-server/webrtc
 
 install -Dm755 "$root/target/release/screen-spy-agent" "$prefix/bin/screen-spy-agent"
 install -Dm755 "$root/target/release/screen-spy-server" "$prefix/bin/screen-spy-server"
