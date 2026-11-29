@@ -89,8 +89,13 @@ check "unknown route is 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' http:
 check "token is 0600" 600 "$(stat -c %a "$DATA/token" 2>/dev/null)"
 check "server.toml is 0600" 600 "$(stat -c %a "$DATA/server.toml" 2>/dev/null)"
 
-token=$(cat "$DATA/token" 2>/dev/null)
-if docker logs "$NAME" 2>&1 | grep -Fq "${token:-__missing__}"; then
+# The container writes these as root, 0600; read through Docker rather than
+# through this uid, and never let an unreadable token pass as "no leak".
+token=$(docker exec "$NAME" cat /data/token 2>/dev/null)
+if [[ -z "$token" ]]; then
+    echo "FAIL  could not read /data/token from the container"
+    FAILED=1
+elif docker logs "$NAME" 2>&1 | grep -Fq "$token"; then
     echo "FAIL  the master token leaked into the log"
     FAILED=1
 else

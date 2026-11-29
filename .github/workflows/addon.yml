@@ -195,7 +195,10 @@ jobs:
           test -s .smoke-data/token
           test "$(stat -c %a .smoke-data/token)" = "600"
           test "$(stat -c %a .smoke-data/server.toml)" = "600"
-          token=$(cat .smoke-data/token)
+          # Container files are root-owned 0600; read through Docker, not the
+          # runner's uid.
+          token=$(docker exec addon-smoke cat /data/token)
+          test -n "$token"
           if docker logs addon-smoke 2>&1 | grep -Fq "$token"; then
             echo "the master token leaked into the add-on log" >&2
             exit 1
