@@ -13,6 +13,7 @@
 #     scripts/ha-mqtt-e2e.sh        Home Assistant MQTT bridge + test broker
 #     scripts/mqtt-tls-e2e.sh       MQTT bridge TLS + optional mTLS
 #     scripts/onvif-e2e.sh          ONVIF discovery + SOAP + RTSP playback
+#     scripts/whep-e2e.sh           WHEP/WebRTC playback through a str0m viewer
 # They bind high ports on 127.0.0.1, drive real ffmpeg/ffprobe/curl/openssl,
 # and build the release binaries themselves.
 
@@ -162,3 +163,7 @@ jobs:
       - name: scripts/onvif-e2e.sh
         timeout-minutes: 25
         run: bash scripts/onvif-e2e.sh
+
+      - name: scripts/whep-e2e.sh
+        timeout-minutes: 25
+        run: bash scripts/whep-e2e.sh

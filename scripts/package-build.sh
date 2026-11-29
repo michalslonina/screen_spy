@@ -30,6 +30,7 @@ image=screen-spy-build:24.04
 if [ -e /.dockerenv ]; then
     target=${CARGO_TARGET_DIR:-$root/target}
     cargo build --profile dist --locked \
+        --features screen-spy-server/webrtc \
         --bin screen-spy-server \
         --bin screen-spy \
         --bin screen-spy-agent
