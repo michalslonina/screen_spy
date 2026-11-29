@@ -16,7 +16,6 @@ name: cross-platform
 on:
   workflow_dispatch:
   push:
-    branches: ['feat/29-cross-platform']
     tags: ['v*']
 
 permissions:

@@ -447,6 +447,20 @@ with the binary at `/usr/bin`, the config at `/etc/screen-spy/server.toml` and
 state under `/var/lib/screen-spy`. Release packaging is described in
 `packaging/README.md`.
 
+Tag releases also carry builds for the other platforms:
+
+| Artifact | Built on | Notes |
+|---|---|---|
+| `…-linux-x86_64.{deb,rpm,tar.gz}` | Ubuntu 24.04 container | glibc 2.39 floor; the only artifacts exercised by the e2e gates |
+| `…-linux-arm64.tar.gz` | Ubuntu 24.04 under QEMU | same glibc floor as x86_64 |
+| `…-macos-x86_64.tar.gz` | macOS 15 Intel runner | unsigned: Gatekeeper needs `xattr -d com.apple.quarantine` |
+| `…-macos-arm64.tar.gz` | cross-compiled on the Intel runner | same unsigned caveat |
+| `…-windows-x86_64.zip` | Windows Server 2022 | MSVC; runtime floor is Windows 10 (xcap's capture API) |
+
+The non-Linux artifacts are build-only: the ffmpeg-driven e2e gates run on
+Linux x86_64, so those platforms are compiled and self-tested, not gate-tested.
+The agent still needs ffmpeg on `PATH` on every platform.
+
 ## Tests
 
 Every test in the workspace is compiled into one executable:
