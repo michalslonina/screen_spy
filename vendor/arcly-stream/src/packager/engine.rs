@@ -36,12 +36,28 @@ pub(crate) struct SegmentEngine<M: Muxer, S: StorageBackend> {
 
 impl<M: Muxer, S: StorageBackend> SegmentEngine<M, S> {
     pub fn new(muxer: M, storage: S, prefix: impl Into<String>, target_duration: u64) -> Self {
+        Self::with_start_seq(muxer, storage, prefix, target_duration, 0)
+    }
+
+    /// Like [`new`](Self::new), but the first segment is numbered `start_seq`
+    /// and each subsequent segment increments from there.
+    ///
+    /// A caller that reconnects to an existing output directory seeds this with
+    /// one past the highest segment already on disk, so segment URIs (and the
+    /// playlist's media sequence) are never reused or rolled backwards.
+    pub fn with_start_seq(
+        muxer: M,
+        storage: S,
+        prefix: impl Into<String>,
+        target_duration: u64,
+        start_seq: u64,
+    ) -> Self {
         Self {
             muxer,
             storage,
             prefix: prefix.into(),
             clock: SegmentClock::new(target_duration),
-            seq: 0,
+            seq: start_seq,
             init_written: false,
             pending_configs: Vec::new(),
         }

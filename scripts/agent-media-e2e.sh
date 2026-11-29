@@ -154,6 +154,34 @@ wait_hls() {
   return 1
 }
 
+# highest_segment <dir> — highest N among strictly named segN.ts files, or
+# empty when there is none.
+highest_segment() {
+  find "$1" -maxdepth 1 -type f -name 'seg*.ts' 2>/dev/null \
+    | sed -n 's#.*/seg\([0-9][0-9]*\)\.ts$#\1#p' \
+    | sort -n | tail -n 1
+}
+
+# media_sequence <playlist> — the first #EXT-X-MEDIA-SEQUENCE value, or empty.
+media_sequence() {
+  sed -n 's/^#EXT-X-MEDIA-SEQUENCE:\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1
+}
+
+# wait_segment_after <dir> <after_seq> <tries_250ms> — wait until a segN.ts with
+# N > after_seq exists (i.e. the reconnected packager has cut a new segment).
+wait_segment_after() {
+  local dir=$1 after=$2 tries=$3 i=0 n
+  while [ "$i" -lt "$tries" ]; do
+    n=$(highest_segment "$dir")
+    if [ -n "$n" ] && [ "$n" -gt "$after" ]; then
+      return 0
+    fi
+    sleep 0.25
+    i=$((i + 1))
+  done
+  return 1
+}
+
 codecs_of_json() {
   printf '%s' "$1" | python3 -c '
 import json, sys
@@ -226,7 +254,7 @@ print("yes" if any(a.get("agent_id") == os.environ["AGENT"] for a in agents) els
 
 # ─────────────────────────── environment / controls ─────────────────────────
 
-for tool in ffmpeg ffprobe curl python3 pgrep; do
+for tool in ffmpeg ffprobe curl python3 pgrep sha256sum stat; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "$tool not found; cannot run the gate" >&2
     exit 2
@@ -699,6 +727,108 @@ if [ -z "$ORPHANS" ]; then
 else
   printf 'orphans after stop:\n%s\n' "$ORPHANS" >>"$LOG"
   record no-orphans FAIL "$(printf '%s' "$ORPHANS" | head -n 1)"
+fi
+
+# ───────────────── reconnect: segment numbering is monotonic ────────────────
+#
+# Re-publish the same agent after a stop. A fresh packager must resume past the
+# highest segment already on disk: the new highest segment number strictly
+# increases, the previously-highest segment file is not rewritten, and
+# #EXT-X-MEDIA-SEQUENCE never moves backwards (Limit 3 in
+# prototype/arcly-media/REPORT-limits.md).
+
+# Let the previous packager flush its final segment and the directory settle so
+# the baseline cannot move underneath us.
+PREV_COUNT=""
+STABLE=0
+for _ in $(seq 1 40); do
+  CUR_COUNT=$(find "$HLS_DIR/live/$AGENT" -maxdepth 1 -type f -name 'seg*.ts' 2>/dev/null | wc -l)
+  if [ "$CUR_COUNT" = "$PREV_COUNT" ]; then
+    STABLE=$((STABLE + 1))
+    [ "$STABLE" -ge 4 ] && break
+  else
+    STABLE=0
+  fi
+  PREV_COUNT=$CUR_COUNT
+  sleep 0.25
+done
+
+OLD_HIGH=$(highest_segment "$HLS_DIR/live/$AGENT")
+OLD_MEDIA_SEQ=$(media_sequence "$HLS_DIR/live/$AGENT/index.m3u8")
+OLD_FILE="$HLS_DIR/live/$AGENT/seg$OLD_HIGH.ts"
+OLD_INODE=$(stat -c '%i' "$OLD_FILE" 2>/dev/null || true)
+OLD_SHA=$(sha256sum "$OLD_FILE" 2>/dev/null | awk '{print $1}')
+printf 'reconnect baseline: highest=%s media_sequence=%s inode=%s sha=%s\n' \
+  "$OLD_HIGH" "$OLD_MEDIA_SEQ" "$OLD_INODE" "$OLD_SHA" >>"$LOG"
+if [ -n "$OLD_HIGH" ] && [ -n "$OLD_MEDIA_SEQ" ] && [ -n "$OLD_SHA" ]; then
+  record reconnect-baseline PASS "run 1 highest=seg$OLD_HIGH seq=$OLD_MEDIA_SEQ"
+else
+  record reconnect-baseline FAIL \
+    "run 1 baseline incomplete: seg=[$OLD_HIGH] seq=[$OLD_MEDIA_SEQ] sha=[$OLD_SHA]"
+fi
+
+RESTART_BODY=$(curl -s -X POST -H 'content-type: application/json' -d '{}' \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/media/start?token=$SECRET")
+RESTART_ACTIVE=$(json_field "$RESTART_BODY" data.media.active)
+if [ "$RESTART_ACTIVE" = true ]; then
+  record reconnect-start PASS "second start reported active"
+  if wait_segment_after "$HLS_DIR/live/$AGENT" "${OLD_HIGH:-0}" 240; then
+    NEW_HIGH=$(highest_segment "$HLS_DIR/live/$AGENT")
+    NEW_MEDIA_SEQ=$(media_sequence "$HLS_DIR/live/$AGENT/index.m3u8")
+    NEW_INODE=$(stat -c '%i' "$OLD_FILE" 2>/dev/null || true)
+    NEW_SHA=$(sha256sum "$OLD_FILE" 2>/dev/null | awk '{print $1}')
+    printf 'reconnect result: highest=%s media_sequence=%s old_inode=%s old_sha=%s\n' \
+      "$NEW_HIGH" "$NEW_MEDIA_SEQ" "$NEW_INODE" "$NEW_SHA" >>"$LOG"
+
+    if [ -n "$NEW_HIGH" ] && [ -n "$OLD_HIGH" ] && [ "$NEW_HIGH" -gt "$OLD_HIGH" ]; then
+      record reconnect-highest PASS "seg$OLD_HIGH -> seg$NEW_HIGH"
+    else
+      record reconnect-highest FAIL "highest did not advance: [$OLD_HIGH] -> [$NEW_HIGH]"
+    fi
+
+    # A reused inode alone proves nothing (the old bug overwrote seg0.ts in
+    # place), so compare the content hash as well.
+    if [ -n "$OLD_INODE" ] && [ "$NEW_INODE" = "$OLD_INODE" ] \
+       && [ -n "$OLD_SHA" ] && [ "$NEW_SHA" = "$OLD_SHA" ]; then
+      record reconnect-old-file-intact PASS "seg$OLD_HIGH.ts unchanged (inode+sha256)"
+    else
+      record reconnect-old-file-intact FAIL \
+        "seg$OLD_HIGH.ts changed: inode [$OLD_INODE]->[$NEW_INODE] sha [$OLD_SHA]->[$NEW_SHA]"
+    fi
+
+    if [ -n "$NEW_MEDIA_SEQ" ] && [ -n "$OLD_MEDIA_SEQ" ] \
+       && [ "$NEW_MEDIA_SEQ" -ge "$OLD_MEDIA_SEQ" ]; then
+      record reconnect-media-sequence PASS "$OLD_MEDIA_SEQ -> $NEW_MEDIA_SEQ"
+    else
+      record reconnect-media-sequence FAIL \
+        "media sequence went backwards: [$OLD_MEDIA_SEQ] -> [$NEW_MEDIA_SEQ]"
+    fi
+  else
+    record reconnect-highest FAIL "no segment beyond seg${OLD_HIGH:-?} in 60 s"
+    record reconnect-old-file-intact FAIL "no new segment"
+    record reconnect-media-sequence FAIL "no new segment"
+  fi
+else
+  record reconnect-start FAIL "second start failed: $RESTART_BODY"
+  record reconnect-highest FAIL "no second start"
+  record reconnect-old-file-intact FAIL "no second start"
+  record reconnect-media-sequence FAIL "no second start"
+fi
+
+RESTART_STOP=$(curl -s -X POST \
+  "http://127.0.0.1:$HTTP_PORT/api/agents/$AGENT/media/stop?token=$SECRET")
+RESTART_STOP_ACTIVE=$(json_field "$RESTART_STOP" data.media.active)
+[ "$RESTART_STOP_ACTIVE" = false ] \
+  && record reconnect-stop PASS "stopped cleanly" \
+  || record reconnect-stop FAIL "stop did not report inactive: $RESTART_STOP"
+
+sleep 0.5
+ORPHANS=$(pgrep -af "ffmpeg .*rtmp://127.0.0.1:$RTMP_PORT/live/$AGENT" 2>/dev/null || true)
+if [ -z "$ORPHANS" ]; then
+  record reconnect-no-orphans PASS "no publisher ffmpeg left after reconnect stop"
+else
+  printf 'orphans after reconnect stop:\n%s\n' "$ORPHANS" >>"$LOG"
+  record reconnect-no-orphans FAIL "$(printf '%s' "$ORPHANS" | head -n 1)"
 fi
 
 # ───────────────────────────── audio=false brief ────────────────────────────

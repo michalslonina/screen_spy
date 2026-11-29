@@ -422,15 +422,20 @@ async fn supervise(engine: Arc<Engine>, shutdown: CancellationToken, hls_dir: Pa
                     let token = shutdown.clone();
                     let stream_id = id.clone();
                     let prefix = hls_prefix(stream_id.as_str());
+                    // Seed the new packager past whatever a previous publish
+                    // (or process) already wrote for this agent: segment URIs and
+                    // the playlist sequence must keep moving forward.
+                    let start_seq = scan_next_segment_seq(&hls_dir.join(&prefix)).unwrap_or(0);
                     let task = tokio::spawn(async move {
-                        let mut packager = HlsSegmenter::new(
+                        let mut packager = HlsSegmenter::with_start_seq(
                             MpegTsMuxer::new(),
                             FsStorage::new(dir),
                             prefix,
                             HLS_TARGET_SECS,
                             HLS_WINDOW,
+                            start_seq,
                         );
-                        info!(stream = %stream_id, "hls packager started");
+                        info!(stream = %stream_id, start_seq, "hls packager started");
                         match handle.package_to(&token, &mut packager).await {
                             Ok(()) => info!(stream = %stream_id, "hls packager stopped"),
                             Err(err) => warn!(
@@ -476,6 +481,48 @@ pub fn valid_hls_file(file: &str) -> bool {
         return false;
     };
     !number.is_empty() && number.len() <= 20 && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Upper bound on a segment number accepted from an output directory.
+///
+/// A stray or malicious `segN.ts` with an absurd `N` must not inflate the next
+/// sequence into overflow territory. At the 2 s target this cap is ~63 years of
+/// uninterrupted output, so a real stream can never reach it; names above it are
+/// treated as junk and ignored.
+pub(crate) const MAX_SCANNED_SEGMENT_SEQ: u64 = 1_000_000_000;
+
+/// Next segment sequence for a stream directory: `max(segN.ts) + 1`.
+///
+/// Returns `None` when `dir` is missing, empty, or contains no parsable segment
+/// name; callers start at 0 in that case. Only names of the exact form
+/// `seg<digits>.ts` count — playlists, `init.*`, part files, and any other junk
+/// are ignored. `N` larger than [`MAX_SCANNED_SEGMENT_SEQ`] is ignored too.
+///
+/// Scanning the directory (rather than an in-memory counter) is deliberate: it
+/// makes segment numbering survive both a publisher reconnect and a process
+/// restart, when no state from the previous run is in memory.
+pub(crate) fn scan_next_segment_seq(dir: &Path) -> Option<u64> {
+    let mut max: Option<u64> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(number) = name.strip_prefix("seg").and_then(|s| s.strip_suffix(".ts")) else {
+            continue;
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(number) = number.parse::<u64>() else {
+            continue;
+        };
+        if number > MAX_SCANNED_SEGMENT_SEQ {
+            continue;
+        }
+        max = Some(max.map_or(number, |current| current.max(number)));
+    }
+    max.and_then(|number| number.checked_add(1))
 }
 
 /// Resolve an HLS file under `<hls_dir>/live/<agent_id>/`, or `None` when the
@@ -875,6 +922,16 @@ impl MediaInfo {
 mod tests {
     use super::*;
     use arcly_stream::TokenAuthenticator;
+    use std::sync::atomic::AtomicU64;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// A unique scratch path under the OS temp dir. It is not created; callers
+    /// create or omit it as the test requires and remove it when done.
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("screen-spy-media-{tag}-{}-{n}", std::process::id()))
+    }
 
     fn config() -> MediaConfig {
         MediaConfig {
@@ -1003,6 +1060,91 @@ rtmp_bind = "127.0.0.1:19350"
             hls_file_path(root, "cam", "seg1.ts"),
             Some(PathBuf::from("/srv/hls/live/cam/seg1.ts"))
         );
+    }
+
+    #[cfg_attr(test, test)]
+    fn scan_next_segment_seq_is_none_for_missing_and_empty_dirs() {
+        // A missing directory (fresh install, agent never published).
+        let missing = temp_dir("scan-missing");
+        let _ = std::fs::remove_dir_all(&missing);
+        assert_eq!(scan_next_segment_seq(&missing), None);
+
+        // An existing but empty directory.
+        let empty = temp_dir("scan-empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(scan_next_segment_seq(&empty), None);
+        // supervise() maps "no segments" to a zero start.
+        assert_eq!(scan_next_segment_seq(&empty).unwrap_or(0), 0);
+
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[cfg_attr(test, test)]
+    fn scan_next_segment_seq_returns_highest_plus_one_across_gaps() {
+        let dir = temp_dir("scan-gaps");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["seg0.ts", "seg2.ts", "seg11.ts"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert_eq!(scan_next_segment_seq(&dir), Some(12));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg_attr(test, test)]
+    fn scan_next_segment_seq_ignores_junk_names() {
+        let dir = temp_dir("scan-junk");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "index.m3u8",
+            "master.m3u8",
+            "init.mp4",
+            "seg.ts",
+            "seg-1.ts",
+            "seg3.m4s",
+            "seg4.ts.bak",
+            "seg0.1.ts",
+            "SEG5.ts",
+            "seg 6.ts",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(dir.join("seg7.ts"), b"x").unwrap();
+        assert_eq!(
+            scan_next_segment_seq(&dir),
+            Some(8),
+            "only the well-formed seg7.ts counts"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg_attr(test, test)]
+    fn scan_next_segment_seq_caps_absurd_numbers() {
+        let dir = temp_dir("scan-cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("seg7.ts"), b"x").unwrap();
+        // One past the cap, and a name too long to parse as u64, are ignored.
+        std::fs::write(
+            dir.join(format!("seg{}.ts", MAX_SCANNED_SEGMENT_SEQ + 1)),
+            b"x",
+        )
+        .unwrap();
+        std::fs::write(dir.join("seg99999999999999999999.ts"), b"x").unwrap();
+        assert_eq!(
+            scan_next_segment_seq(&dir),
+            Some(8),
+            "absurd names must not inflate the counter"
+        );
+
+        // Exactly at the cap is accepted, and +1 does not overflow.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("seg{MAX_SCANNED_SEGMENT_SEQ}.ts")), b"x").unwrap();
+        assert_eq!(
+            scan_next_segment_seq(&dir),
+            Some(MAX_SCANNED_SEGMENT_SEQ + 1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg_attr(test, test)]
@@ -1623,6 +1765,22 @@ rtmp_bind = "127.0.0.1:19350"
             (
                 "hls_paths_stay_under_the_stream_directory",
                 hls_paths_stay_under_the_stream_directory,
+            ),
+            (
+                "scan_next_segment_seq_is_none_for_missing_and_empty_dirs",
+                scan_next_segment_seq_is_none_for_missing_and_empty_dirs,
+            ),
+            (
+                "scan_next_segment_seq_returns_highest_plus_one_across_gaps",
+                scan_next_segment_seq_returns_highest_plus_one_across_gaps,
+            ),
+            (
+                "scan_next_segment_seq_ignores_junk_names",
+                scan_next_segment_seq_ignores_junk_names,
+            ),
+            (
+                "scan_next_segment_seq_caps_absurd_numbers",
+                scan_next_segment_seq_caps_absurd_numbers,
             ),
             (
                 "hls_urls_are_relative_without_a_public_origin",
