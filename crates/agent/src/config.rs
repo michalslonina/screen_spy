@@ -36,8 +36,13 @@ pub struct Config {
     pub token: String,
     /// Defaults to ~/.local/share/screen-spy.
     pub data_dir: Option<PathBuf>,
-    /// "primary", "all", or a zero-based monitor index.
+    /// "primary", "all", or a zero-based monitor index. Ignored on Wayland,
+    /// where the portal asks which screen to share.
     pub monitor: String,
+    /// auto | wayland | x11. "auto" follows the session type; "wayland" drives
+    /// the xdg-desktop-portal ScreenCast portal, which is the only capture path
+    /// that works on GNOME Wayland.
+    pub capture_backend: String,
     pub capture_fps: f32,
     pub capture_width: u32,
     pub crf: u8,
@@ -123,6 +128,7 @@ impl Default for Config {
             token: String::new(),
             data_dir: None,
             monitor: "primary".to_string(),
+            capture_backend: "auto".to_string(),
             capture_fps: DEFAULT_CAPTURE_FPS,
             capture_width: DEFAULT_CAPTURE_WIDTH,
             crf: DEFAULT_CRF,
@@ -289,6 +295,15 @@ impl Config {
         }
         if !self.server_url.starts_with("ws://") && !self.server_url.starts_with("wss://") {
             bail!("server_url must start with ws:// or wss://");
+        }
+        if !matches!(
+            self.capture_backend.trim().to_ascii_lowercase().as_str(),
+            "auto" | "wayland" | "portal" | "x11" | "xorg"
+        ) {
+            bail!(
+                "capture_backend must be auto, wayland, or x11 (got {:?})",
+                self.capture_backend
+            );
         }
         if self.server_url.starts_with("wss://") {
             if self.tls.ca_cert.is_none() {

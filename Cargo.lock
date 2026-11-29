@@ -3485,6 +3485,7 @@ name = "screen-spy-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -3492,6 +3493,8 @@ dependencies = [
  "futures-util",
  "hostname",
  "image",
+ "pipewire",
+ "pollster",
  "rusqlite",
  "rustls",
  "rustls-pemfile",

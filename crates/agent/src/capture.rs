@@ -15,6 +15,7 @@ use crate::encoder::{detect_encoder, SegmentEncoder};
 use crate::state::{AudioChunk, LiveSettings, Shared};
 use crate::synthetic;
 use crate::util::{even, now_ms};
+use crate::wayland::{use_wayland, WaylandSource};
 
 pub fn spawn(state: Arc<Shared>, cfg: Config) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -69,6 +70,7 @@ fn run(state: Arc<Shared>, cfg: Config) -> Result<()> {
         if settings.paused && live.is_none() && media.is_none() && snapshot_request.is_none() {
             finalize(&mut enc, &state);
             drain_audio(&mut audio_rx, &mut enc);
+            source.set_idle();
             sleep_interruptible(&state, Duration::from_millis(250));
             continue;
         }
@@ -400,7 +402,7 @@ fn enumerate_monitors() -> Result<Vec<xcap::Monitor>> {
     let monitors =
         xcap::Monitor::all().map_err(|e| anyhow::anyhow!("enumerating monitors: {e}"))?;
     if monitors.is_empty() {
-        bail!("no monitors found (Wayland portal permission denied?)");
+        bail!("no monitors found");
     }
     Ok(monitors)
 }
@@ -412,7 +414,21 @@ fn monitor_name(monitor: &xcap::Monitor, index: usize) -> String {
 }
 
 /// Metadata for `--list-monitors`; capture selection still uses the handles.
-pub fn monitor_summaries() -> Result<Vec<MonitorSummary>> {
+///
+/// On Wayland there is nothing to enumerate: xcap's enumeration is
+/// libwayshot/wlr-screencopy, which GNOME does not implement, and the portal
+/// asks the person at the machine which screen to share instead of letting us
+/// pick. Report the one portal stream so the output still makes sense.
+pub fn monitor_summaries(backend: &str) -> Result<Vec<MonitorSummary>> {
+    if use_wayland(backend) {
+        return Ok(vec![MonitorSummary {
+            index: 0,
+            primary: true,
+            width: 0,
+            height: 0,
+            name: "wayland screencast (size chosen in the portal dialog)".to_string(),
+        }]);
+    }
     Ok(enumerate_monitors()?
         .iter()
         .enumerate()
@@ -435,6 +451,9 @@ enum Source {
         monitors: Vec<xcap::Monitor>,
         label: String,
     },
+    /// xdg-desktop-portal ScreenCast; the only path that works on GNOME
+    /// Wayland (see `crate::wayland`).
+    Wayland(WaylandSource),
 }
 
 impl Source {
@@ -444,6 +463,20 @@ impl Source {
                 width: 1280,
                 height: 720,
             });
+        }
+
+        if use_wayland(&cfg.capture_backend) {
+            // The portal, not `monitor`, decides which screen is shared. Say so
+            // instead of silently ignoring the setting.
+            if !matches!(cfg.monitor.trim(), "primary" | "") {
+                warn!(
+                    monitor = %cfg.monitor,
+                    "monitor selection is ignored on Wayland: the portal asks which screen to share"
+                );
+            }
+            return Ok(Self::Wayland(WaylandSource::new(
+                cfg.data_dir().join("wayland-restore-token"),
+            )));
         }
 
         let mut monitors = enumerate_monitors()?;
@@ -494,6 +527,15 @@ impl Source {
         match self {
             Self::Synthetic { width, height } => format!("synthetic {width}x{height}"),
             Self::Screen { label, .. } => label.clone(),
+            Self::Wayland(source) => source.label(),
+        }
+    }
+
+    /// Let a source that can be paused stop doing work while nothing wants a
+    /// frame. Only the portal stream costs anything to leave running.
+    fn set_idle(&self) {
+        if let Self::Wayland(source) = self {
+            source.set_active(false);
         }
     }
 
@@ -516,6 +558,7 @@ impl Source {
                     Ok(composite(images))
                 }
             }
+            Self::Wayland(source) => source.capture(),
         }
     }
 }

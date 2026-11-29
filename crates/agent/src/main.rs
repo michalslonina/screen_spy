@@ -95,7 +95,7 @@ fn real_main() -> Result<()> {
     }
 
     if args.list_monitors {
-        return list_monitors();
+        return list_monitors(&cfg);
     }
 
     let notes = cfg.normalize();
@@ -164,8 +164,8 @@ fn real_main() -> Result<()> {
     Ok(())
 }
 
-fn list_monitors() -> Result<()> {
-    for monitor in capture::monitor_summaries()? {
+fn list_monitors(cfg: &config::Config) -> Result<()> {
+    for monitor in capture::monitor_summaries(&cfg.capture_backend)? {
         println!(
             "{}\t{}\t{}x{}\t{}",
             monitor.index,

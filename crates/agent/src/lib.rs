@@ -14,6 +14,7 @@ pub mod state;
 pub mod store;
 pub mod synthetic;
 pub mod util;
+pub mod wayland;
 
 #[cfg(feature = "test-support")]
 pub fn test_cases() -> Vec<(&'static str, fn())> {
@@ -23,6 +24,7 @@ pub fn test_cases() -> Vec<(&'static str, fn())> {
     cases.extend(util::tests::cases());
     cases.extend(synthetic::tests::cases());
     cases.extend(capture::tests::cases());
+    cases.extend(wayland::tests::cases());
     cases.extend(encoder::tests::cases());
     cases.extend(media::tests::cases());
     cases.extend(logs::tests::cases());

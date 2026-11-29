@@ -32,6 +32,16 @@ base64.workspace = true
 clap = { version = "4", features = ["derive"] }
 toml = "0.9"
 xcap = "0.9"
+# The Wayland screencast path (crates/agent/src/wayland.rs). Both are already in
+# the tree through xcap, so this adds no third-party code -- only a path from
+# our code to them.
+ashpd = { version = "0.14", default-features = false, features = [
+    "async-io",
+    "pipewire",
+    "screencast",
+] }
+pipewire = "0.10"
+pollster = "1"
 image = "0.25"
 rusqlite = { version = "0.43", features = ["bundled"] }
 hostname = "0.4"
