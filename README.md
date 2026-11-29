@@ -415,6 +415,13 @@ in [docs/media-tls.md](docs/media-tls.md).
 
 ## Home Assistant
 
+On Home Assistant OS the server itself runs as a Supervisor add-on: add this
+repository (`https://github.com/michalslonina/screen_spy`) under
+Settings → Add-ons → Add-on Store → Repositories. The add-on uses host
+networking, takes the MQTT credentials from the Supervisor's Mosquitto service,
+and keeps its token and config in `/data`; see
+[home-assistant-addon/README.md](home-assistant-addon/README.md).
+
 The optional MQTT bridge exposes each agent as one Home Assistant device with
 availability, capture controls, sensors, snapshot/live buttons, and a
 still-image camera. Enable `[mqtt]` on the server; no agent-side MQTT is

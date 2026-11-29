@@ -11,3 +11,6 @@ __pycache__
 *.flv
 *.ts
 .DS_Store
+
+dist*
+.smoke-data

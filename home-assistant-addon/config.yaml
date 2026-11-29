@@ -1,0 +1,42 @@
+name: Screen Spy
+version: "0.1.0"
+slug: screen_spy
+description: Screen Spy control server - live view, capture control, HLS/RTSP and optional WebRTC
+url: https://github.com/michalslonina/screen_spy
+arch:
+  - amd64
+  - aarch64
+image: ghcr.io/michalslonina/screen-spy-addon-{arch}
+startup: application
+boot: auto
+init: false
+# RTMP/RTSP and the per-session WHEP UDP sockets need real host ports, so the
+# add-on shares the host network namespace instead of publishing ports.
+host_network: true
+# Credentials for the broker come from the Supervisor's MQTT service, so the
+# broker password never has to be copied into the add-on options.
+services:
+  - mqtt:want
+watchdog: "http://127.0.0.1:8787/health"
+options:
+  token: ""
+  http_port: 8787
+  log_level: info
+  mqtt_enabled: true
+  snapshot_interval: 0
+  media_enabled: true
+  public_rtsp_url: ""
+  public_rtmp_url: ""
+  webrtc_enabled: false
+  webrtc_bind_ip: ""
+schema:
+  token: password
+  http_port: port
+  log_level: list(trace|debug|info|warn|error)
+  mqtt_enabled: bool
+  snapshot_interval: int(0,86400)
+  media_enabled: bool
+  public_rtsp_url: str?
+  public_rtmp_url: str?
+  webrtc_enabled: bool
+  webrtc_bind_ip: str?

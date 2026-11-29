@@ -1,0 +1,204 @@
+name: addon
+
+# Builds the Home Assistant add-on image for both Supervisor architectures.
+# On a `v*` tag the images are pushed to GHCR as
+# `ghcr.io/michalslonina/screen-spy-addon-{amd64,aarch64}:<version>` plus
+# `:latest`; a manual run builds and smoke-tests the amd64 image without
+# pushing.
+#
+# The add-on is intentionally built from source inside the image: the release
+# binaries link against Ubuntu 24.04's glibc (2.39) and cannot run on the
+# Debian 12 Home Assistant base image (glibc 2.36).
+
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Publish ghcr.io images at the version in home-assistant-addon/config.yaml
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  REGISTRY: ghcr.io
+  OWNER: michalslonina
+
+jobs:
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    outputs:
+      value: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        run: |
+          addon=$(sed -n 's/^version: "\(.*\)"/\1/p' home-assistant-addon/config.yaml)
+          if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
+            value=${GITHUB_REF#refs/tags/v}
+            # The add-on version is what Supervisor pulls; a tag that disagrees
+            # would publish an image nobody installs.
+            if [ "$addon" != "$value" ]; then
+              echo "home-assistant-addon/config.yaml says $addon but the tag says $value" >&2
+              exit 1
+            fi
+          elif [ "${{ inputs.push }}" = "true" ]; then
+            # A manual publish has no tag to derive from, and Supervisor pulls
+            # the tag that matches the add-on version.
+            value=$addon
+          else
+            base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+            value="$base-git$(git rev-parse --short HEAD)"
+          fi
+          # Docker tags cannot carry `~`.
+          value=${value//\~/-}
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+          echo "building $value"
+
+  build:
+    name: addon (${{ matrix.arch }})
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, aarch64]
+    env:
+      PUSH: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.push }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the image
+        # The arm64 image is only needed for a published release; a manual run
+        # builds amd64 (which the smoke job exercises) and skips the slow
+        # emulated build.
+        if: matrix.arch == 'amd64' || env.PUSH == 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.version.outputs.value }}
+        run: |
+          set -eu
+          image="${REGISTRY}/${OWNER}/screen-spy-addon-${ARCH}"
+          tags=(-t "${image}:${VERSION}" -t "${image}:latest")
+          output=()
+          if [ "${PUSH}" = "true" ]; then
+            output=(--push)
+          fi
+          docker buildx build \
+            --platform "linux/${ARCH}" \
+            --build-arg "BUILD_FROM=${REGISTRY}/home-assistant/${ARCH}-base-debian:bookworm" \
+            --build-arg "BUILD_ARCH=${ARCH}" \
+            --cache-from "type=gha,scope=addon-${ARCH}" \
+            --cache-to "type=gha,mode=max,scope=addon-${ARCH}" \
+            -f home-assistant-addon/Dockerfile \
+            "${tags[@]}" \
+            "${output[@]}" .
+
+      # Supervisor pulls the image anonymously, so a private GHCR package
+      # would install with "not found". GITHUB_TOKEN usually cannot change a
+      # user package's visibility; the step then says what to click.
+      - name: Make the package public
+        if: env.PUSH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          gh api --method PATCH "/user/packages/container/screen-spy-addon-${ARCH}" \
+            -f visibility=public \
+            || echo "set Packages -> screen-spy-addon-${ARCH} -> visibility to Public"
+
+  smoke:
+    name: smoke (amd64)
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the image for loading
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: home-assistant-addon/Dockerfile
+          load: true
+          platforms: linux/amd64
+          build-args: |
+            BUILD_FROM=ghcr.io/home-assistant/amd64-base-debian:bookworm
+            BUILD_ARCH=amd64
+          tags: screen-spy-addon:smoke
+          cache-from: type=gha,scope=addon-amd64
+          cache-to: type=gha,mode=max,scope=addon-amd64
+
+      - name: Run the add-on
+        run: |
+          set -eu
+          mkdir -p .smoke-data
+          cat > .smoke-data/options.json <<'EOF'
+          {
+            "token": "",
+            "http_port": 8787,
+            "log_level": "info",
+            "mqtt_enabled": false,
+            "snapshot_interval": 0,
+            "media_enabled": false,
+            "public_rtsp_url": "",
+            "public_rtmp_url": "",
+            "webrtc_enabled": false,
+            "webrtc_bind_ip": ""
+          }
+          EOF
+          docker run -d --name addon-smoke --network host \
+            -v "$PWD/.smoke-data:/data" \
+            -e S6_BEHAVIOUR_IF_STAGE2_FAILS=2 \
+            screen-spy-addon:smoke
+
+      - name: Probe
+        run: |
+          set -eu
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/health || true)
+            [ "$code" = "200" ] && break
+            sleep 1
+          done
+          echo "health: ${code:-none}"
+          test "$code" = "200"
+          # Known-negative control: an unknown route must not answer 200.
+          missing=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/definitely-not-a-route)
+          echo "unknown route: ${missing}"
+          test "$missing" = "404"
+          # The token is generated once, stored 0600, and never logged.
+          test -s .smoke-data/token
+          test "$(stat -c %a .smoke-data/token)" = "600"
+          test "$(stat -c %a .smoke-data/server.toml)" = "600"
+          token=$(cat .smoke-data/token)
+          if docker logs addon-smoke 2>&1 | grep -Fq "$token"; then
+            echo "the master token leaked into the add-on log" >&2
+            exit 1
+          fi
+          docker stop addon-smoke
+          docker rm addon-smoke

@@ -9,6 +9,51 @@ MQTT gives Home Assistant the control plane (availability, capture settings,
 snapshot, media start/stop) and a still-image camera. Live H.264/AAC is served
 by the media plane over HLS and RTSP; see [Cameras](#cameras).
 
+## Add-on (server on Home Assistant OS)
+
+`home-assistant-addon/` is a Supervisor add-on that runs `screen-spy-server`
+on the Home Assistant host. Add `https://github.com/michalslonina/screen_spy`
+as an add-on repository and install **Screen Spy**. Images are published for
+`amd64` and `aarch64` (`ghcr.io/michalslonina/screen-spy-addon-{arch}`) by
+`.github/workflows/addon.yml`; the server is compiled inside the add-on image,
+because the release binaries link against Ubuntu 24.04's glibc (2.39) and the
+add-on base image is Debian 12 (2.36).
+
+Distribution needs anonymous access. A private repository cannot be added by
+URL — copy `home-assistant-addon/` into `/addons/screen_spy/` and install it
+locally instead — and the GHCR packages must be set to public, because
+Supervisor pulls them without credentials. The image tag is the `version` in
+`config.yaml`, so bump it on every release; `addon.yml` fails the tag build if
+the two disagree.
+
+What the add-on does that a manual install does not:
+
+- `host_network: true`, because RTMP 1935, RTSP 8554 and the per-session WHEP
+  UDP sockets need real host ports (ephemeral UDP cannot be published).
+- Reads `host`, `port`, `username` and `password` from the Supervisor's MQTT
+  service (`services: [mqtt:want]`), so the Mosquitto credentials never appear
+  in the add-on options. The broker name `core-mosquitto` is rewritten to
+  `127.0.0.1`, because Supervisor names do not resolve in host network mode.
+- Detects the LAN address (Supervisor default interface, then `hostname -I`)
+  and uses it for the default `public_rtsp_url` / `public_rtmp_url` and the
+  WHEP ICE candidate.
+- Writes `/data/server.toml` and `/data/token` as `0600`; both survive add-on
+  updates and are captured by Home Assistant snapshots. The token is never
+  logged.
+
+Options map to the `[media]`/`[mqtt]` keys above: `token`, `http_port`,
+`log_level`, `mqtt_enabled`, `snapshot_interval`, `media_enabled`,
+`public_rtsp_url`, `public_rtmp_url`, `webrtc_enabled`, `webrtc_bind_ip`.
+
+Agents then point at the Home Assistant host:
+
+```sh
+screen-spy-agent --server http://homeassistant.home.arpa:8787 --token <token>
+```
+
+The watchdog probes `http://127.0.0.1:8787/health`, so keep `http_port` at
+`8787` or turn the watchdog off.
+
 ## Mosquitto
 
 Minimal authenticated broker:
