@@ -1,0 +1,49 @@
+[package]
+name = "whep-live"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+# Standalone: do not become a member of the parent screen-spy workspace.
+[workspace]
+
+[[bin]]
+name = "whep-live"
+path = "src/main.rs"
+
+[dependencies]
+# Gate against the CURRENT vendored fork, not crates.io. The fork keeps
+# version = "0.8.3"; the path is what selects the local source. The companion
+# crate's `arcly-stream = "0.8.0"` resolves to this same fork via [patch].
+arcly-stream = { path = "../../vendor/arcly-stream", features = [
+    "webrtc",
+    "rtmp",
+    "rtsp",
+    "hls",
+    "mpegts",
+    "storage-fs",
+    "auth-token",
+    "ingest",
+] }
+arcly-stream-webrtc = "=0.3.1"
+str0m = { version = "=0.19.0", default-features = false, features = ["aws-lc-rs"] }
+
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "signal",
+    "time",
+    "net",
+    "io-util",
+    "sync",
+    "fs",
+] }
+tokio-util = "0.7"
+axum = "0.8"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[patch.crates-io]
+arcly-stream = { path = "../../vendor/arcly-stream" }
