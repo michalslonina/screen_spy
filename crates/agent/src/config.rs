@@ -21,6 +21,7 @@ pub const DEFAULT_MEDIA_AUDIO: bool = true;
 pub const DEFAULT_MEDIA_PRESET: &str = "ultrafast";
 pub const DEFAULT_MEDIA_GOP_SECS: u32 = 2;
 pub const DEFAULT_MEDIA_AUDIO_BITRATE_KBPS: u32 = 128;
+pub const DEFAULT_FB_DEVICE: &str = "/dev/fb0";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -39,10 +40,20 @@ pub struct Config {
     /// "primary", "all", or a zero-based monitor index. Ignored on Wayland,
     /// where the portal asks which screen to share.
     pub monitor: String,
-    /// auto | wayland | x11. "auto" follows the session type; "wayland" drives
-    /// the xdg-desktop-portal ScreenCast portal, which is the only capture path
-    /// that works on GNOME Wayland.
+    /// auto | wayland | x11 | fbgrab | kmsgrab. "auto" follows the session
+    /// type; "wayland" drives the xdg-desktop-portal ScreenCast portal;
+    /// "fbgrab" reads the raw kernel framebuffer and "kmsgrab" reads the KMS
+    /// scanout buffer (both Linux only, neither needs a display server or a
+    /// consent dialog).
     pub capture_backend: String,
+    /// Framebuffer device used by `capture_backend = "fbgrab"`.
+    pub fb_device: PathBuf,
+    /// DRM card used by `capture_backend = "kmsgrab"`. Defaults to the first
+    /// `/dev/dri/cardN` with an active scanout.
+    pub drm_device: Option<PathBuf>,
+    /// Detile a tiled KMS scanout through the GPU (EGL + GL). On by default;
+    /// turning it off makes a tiled scanout an error instead of a GPU import.
+    pub kmsgrab_detile: bool,
     pub capture_fps: f32,
     pub capture_width: u32,
     pub crf: u8,
@@ -129,6 +140,9 @@ impl Default for Config {
             data_dir: None,
             monitor: "primary".to_string(),
             capture_backend: "auto".to_string(),
+            fb_device: PathBuf::from(DEFAULT_FB_DEVICE),
+            drm_device: None,
+            kmsgrab_detile: true,
             capture_fps: DEFAULT_CAPTURE_FPS,
             capture_width: DEFAULT_CAPTURE_WIDTH,
             crf: DEFAULT_CRF,
@@ -296,14 +310,17 @@ impl Config {
         if !self.server_url.starts_with("ws://") && !self.server_url.starts_with("wss://") {
             bail!("server_url must start with ws:// or wss://");
         }
-        if !matches!(
-            self.capture_backend.trim().to_ascii_lowercase().as_str(),
-            "auto" | "wayland" | "portal" | "x11" | "xorg"
-        ) {
-            bail!(
-                "capture_backend must be auto, wayland, or x11 (got {:?})",
+        match self.capture_backend.trim().to_ascii_lowercase().as_str() {
+            "auto" | "wayland" | "portal" | "x11" | "xorg" => {}
+            #[cfg(target_os = "linux")]
+            "fbgrab" | "fbdev" | "fb" | "framebuffer" => {}
+            #[cfg(target_os = "linux")]
+            "kmsgrab" | "kms" | "drm" => {}
+            _ => bail!(
+                "capture_backend must be auto, wayland, x11, fbgrab, or kmsgrab \
+                 (fbgrab and kmsgrab are Linux only; got {:?})",
                 self.capture_backend
-            );
+            ),
         }
         if self.server_url.starts_with("wss://") {
             if self.tls.ca_cert.is_none() {
@@ -362,6 +379,10 @@ server_url = "ws://127.0.0.1:8787/agent"
 token = "{token}"
 # data_dir = "/home/benjamin/.local/share/screen-spy"
 monitor = "primary"          # "primary", "all", or a monitor index
+capture_backend = "auto"     # auto | wayland | x11 | fbgrab | kmsgrab (Linux)
+# fb_device = "/dev/fb0"     # only used by capture_backend = "fbgrab"
+# drm_device = "/dev/dri/card1"  # only used by capture_backend = "kmsgrab"
+# kmsgrab_detile = true      # detile a tiled scanout through the GPU
 capture_fps = 1.0            # archival cadence; one frame per second is plenty
 capture_width = 1280         # downscale width; 0 means 1280
 crf = 42                     # higher = smaller files
@@ -478,6 +499,23 @@ pub(crate) mod tests {
     }
 
     #[cfg_attr(test, test)]
+    fn kmsgrab_detile_defaults_on_and_is_configurable() {
+        assert!(Config::default().kmsgrab_detile);
+        let cfg: Config = toml::from_str("token = \"x\"\nkmsgrab_detile = false").unwrap();
+        assert!(!cfg.kmsgrab_detile);
+
+        // The example config must mention the knob, or nobody finds it. Write
+        // into a fresh directory: `write_example` chmods the parent to 0700,
+        // which fails on /tmp itself.
+        let dir = std::env::temp_dir().join(format!("screen-spy-example-{}", std::process::id()));
+        let path = dir.join("agent.toml");
+        write_example(&path, "t").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(text.contains("kmsgrab_detile"));
+    }
+
+    #[cfg_attr(test, test)]
     fn wss_requires_ca_and_complete_client_identity() {
         let base = Config {
             token: "x".into(),
@@ -525,6 +563,10 @@ pub(crate) mod tests {
                 media_defaults_and_normalization,
             ),
             ("toml_roundtrip", toml_roundtrip),
+            (
+                "kmsgrab_detile_defaults_on_and_is_configurable",
+                kmsgrab_detile_defaults_on_and_is_configurable,
+            ),
             (
                 "wss_requires_ca_and_complete_client_identity",
                 wss_requires_ca_and_complete_client_identity,

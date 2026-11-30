@@ -56,6 +56,21 @@ rustls = { version = "0.23", default-features = false, features = [
 rustls-pemfile = "2"
 rustls-pki-types = "1"
 
+# The framebuffer and KMS paths (crates/agent/src/fbgrab.rs, kmsgrab.rs) need
+# the fbdev and DRM ioctls, and detiling a tiled scanout (detile.rs) imports
+# the DMA-BUF into EGL and reads it back through GL. All of these are already
+# in the tree through xcap and its Wayland backend; naming them here adds no
+# third-party code.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+drm = "0.15"
+drm-ffi = "0.9"
+drm-fourcc = "2.2"
+gl = "0.14"
+khronos-egl = { version = "6", features = ["static"] }
+# Only the opt-in EGL probe test allocates a buffer to detile.
+gbm = "0.18"
+
 # Test-only: the wss tests start the real server with a generated PKI.
 screen-spy-server = { workspace = true, optional = true }
 

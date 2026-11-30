@@ -227,6 +227,39 @@ enumeration always goes through xcb/randr even on Wayland, so `--list-monitors`
 also needs `DISPLAY` and `XAUTHORITY` set; a missing one shows up as
 `Connection closed, error during parsing display string`.
 
+### Framebuffer capture (`fbgrab`)
+
+Set `capture_backend = "fbgrab"` to read the kernel framebuffer directly
+instead of driving X11 or the portal. `fb_device` selects the device (default
+`/dev/fb0`); the agent needs read access, i.e. membership in `video`. This path
+needs no display server and shows no consent dialog, but it can only see what
+the kernel's fbdev layer holds: a compositor that renders straight through KMS
+does not mirror its scanout to `/dev/fbN`, and the buffer can then be stale or
+black. Check on the target with `--list-monitors` (it reports the framebuffer
+geometry) and watch the agent logs — it warns when frames stay all black.
+
+### KMS scanout capture (`kmsgrab`)
+
+Set `capture_backend = "kmsgrab"` to read the DRM scanout buffer directly.
+`drm_device` selects the card (default: the first `/dev/dri/cardN` with an
+active scanout). No display server, no portal, no consent dialog. One kernel
+requirement:
+
+- Exporting the buffer needs `CAP_SYS_ADMIN`, so the agent must run as root —
+  a **system** unit, not a user unit. Unprivileged, `--list-monitors` still
+  reports the geometry, format and modifier, but every capture fails with the
+  `CAP_SYS_ADMIN` message.
+
+Intel, AMD and NVIDIA compositors normally scan out a tiled buffer, which no
+CPU read turns back into a picture. The scanout dmabuf is then imported into
+EGL (`EGL_EXT_image_dma_buf_import` + `_modifiers`, with the modifier so the
+driver detiles it) and blitted through the GPU into a linear RGBA buffer. This
+needs a working EGL/GL driver for the card; it does not need a session or a
+`WAYLAND_DISPLAY`. A linear scanout skips GL entirely and is read straight
+from the mapping. `kmsgrab_detile = false` disables the GPU path, and a tiled
+scanout then fails with its modifier named (e.g. `0x3000000004fe014`) instead
+of a scrambled image.
+
 A systemd **user** unit should force the X11 environment regardless of what
 the session exports, because a stale `WAYLAND_DISPLAY` silently selects the
 blocked path:

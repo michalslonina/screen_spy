@@ -165,7 +165,7 @@ fn real_main() -> Result<()> {
 }
 
 fn list_monitors(cfg: &config::Config) -> Result<()> {
-    for monitor in capture::monitor_summaries(&cfg.capture_backend)? {
+    for monitor in capture::monitor_summaries(cfg)? {
         println!(
             "{}\t{}\t{}x{}\t{}",
             monitor.index,

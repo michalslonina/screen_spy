@@ -76,11 +76,15 @@ pub fn session_is_wayland() -> bool {
     matches!(std::env::var("WAYLAND_DISPLAY"), Ok(value) if !value.is_empty())
 }
 
-/// Resolve the `capture_backend` config value ("auto", "wayland", "x11").
+/// Resolve the `capture_backend` config value ("auto", "wayland", "x11",
+/// "fbgrab", "kmsgrab"). Those two are handled before this is consulted, but
+/// they must never fall through to the session default and pick the portal.
 pub fn use_wayland(explicit: &str) -> bool {
     match explicit.trim().to_ascii_lowercase().as_str() {
         "wayland" | "portal" => true,
         "x11" | "xorg" => false,
+        "fbgrab" | "fbdev" | "fb" | "framebuffer" => false,
+        "kmsgrab" | "kms" | "drm" => false,
         _ => session_is_wayland(),
     }
 }

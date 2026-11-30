@@ -12,10 +12,36 @@ use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::encoder::{detect_encoder, SegmentEncoder};
+#[cfg(target_os = "linux")]
+use crate::fbgrab::{describe as describe_framebuffer, FbGrabSource};
+#[cfg(target_os = "linux")]
+use crate::kmsgrab::{describe as describe_scanout, KmsGrabSource};
 use crate::state::{AudioChunk, LiveSettings, Shared};
 use crate::synthetic;
 use crate::util::{even, now_ms};
 use crate::wayland::{use_wayland, WaylandSource};
+
+/// True when `capture_backend` selects the raw framebuffer (`fbgrab`) path.
+///
+/// Parsed on every platform so a value can be recognised before it reaches
+/// the Linux-only source; `config::validate` rejects it elsewhere.
+pub fn use_fbgrab(explicit: &str) -> bool {
+    matches!(
+        explicit.trim().to_ascii_lowercase().as_str(),
+        "fbgrab" | "fbdev" | "fb" | "framebuffer"
+    )
+}
+
+/// True when `capture_backend` selects the KMS scanout (`kmsgrab`) path.
+///
+/// Same rule as `use_fbgrab`: recognised on every platform, rejected by
+/// `config::validate` outside Linux.
+pub fn use_kmsgrab(explicit: &str) -> bool {
+    matches!(
+        explicit.trim().to_ascii_lowercase().as_str(),
+        "kmsgrab" | "kms" | "drm"
+    )
+}
 
 pub fn spawn(state: Arc<Shared>, cfg: Config) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
@@ -418,9 +444,31 @@ fn monitor_name(monitor: &xcap::Monitor, index: usize) -> String {
 /// On Wayland there is nothing to enumerate: xcap's enumeration is
 /// libwayshot/wlr-screencopy, which GNOME does not implement, and the portal
 /// asks the person at the machine which screen to share instead of letting us
-/// pick. Report the one portal stream so the output still makes sense.
-pub fn monitor_summaries(backend: &str) -> Result<Vec<MonitorSummary>> {
-    if use_wayland(backend) {
+/// pick. On the framebuffer path the device itself is the one screen.
+pub fn monitor_summaries(cfg: &Config) -> Result<Vec<MonitorSummary>> {
+    #[cfg(target_os = "linux")]
+    if use_fbgrab(&cfg.capture_backend) {
+        let (width, height, name) = describe_framebuffer(&cfg.fb_device)?;
+        return Ok(vec![MonitorSummary {
+            index: 0,
+            primary: true,
+            width,
+            height,
+            name,
+        }]);
+    }
+    #[cfg(target_os = "linux")]
+    if use_kmsgrab(&cfg.capture_backend) {
+        let (width, height, name) = describe_scanout(cfg.drm_device.as_deref())?;
+        return Ok(vec![MonitorSummary {
+            index: 0,
+            primary: true,
+            width,
+            height,
+            name,
+        }]);
+    }
+    if use_wayland(&cfg.capture_backend) {
         return Ok(vec![MonitorSummary {
             index: 0,
             primary: true,
@@ -454,6 +502,24 @@ enum Source {
     /// xdg-desktop-portal ScreenCast; the only path that works on GNOME
     /// Wayland (see `crate::wayland`).
     Wayland(WaylandSource),
+    /// Raw kernel framebuffer (`/dev/fbN`), the `fbgrab` method.
+    #[cfg(target_os = "linux")]
+    FbGrab(FbGrabSource),
+    /// KMS scanout buffer on a DRM card, the `kmsgrab` method.
+    #[cfg(target_os = "linux")]
+    KmsGrab(KmsGrabSource),
+}
+
+/// The device-level backends see the whole card, not one monitor. Say so
+/// instead of silently ignoring `monitor`.
+#[cfg(target_os = "linux")]
+fn note_whole_screen(cfg: &Config, what: &str) {
+    if !matches!(cfg.monitor.trim(), "primary" | "all" | "") {
+        warn!(
+            monitor = %cfg.monitor,
+            "monitor selection is ignored: {what} is captured as one whole-screen image"
+        );
+    }
 }
 
 impl Source {
@@ -463,6 +529,21 @@ impl Source {
                 width: 1280,
                 height: 720,
             });
+        }
+
+        #[cfg(target_os = "linux")]
+        if use_fbgrab(&cfg.capture_backend) {
+            note_whole_screen(cfg, "the framebuffer");
+            return Ok(Self::FbGrab(FbGrabSource::new(&cfg.fb_device)?));
+        }
+
+        #[cfg(target_os = "linux")]
+        if use_kmsgrab(&cfg.capture_backend) {
+            note_whole_screen(cfg, "the KMS scanout");
+            return Ok(Self::KmsGrab(KmsGrabSource::new(
+                cfg.drm_device.as_deref(),
+                cfg.kmsgrab_detile,
+            )?));
         }
 
         if use_wayland(&cfg.capture_backend) {
@@ -528,6 +609,10 @@ impl Source {
             Self::Synthetic { width, height } => format!("synthetic {width}x{height}"),
             Self::Screen { label, .. } => label.clone(),
             Self::Wayland(source) => source.label(),
+            #[cfg(target_os = "linux")]
+            Self::FbGrab(source) => source.label(),
+            #[cfg(target_os = "linux")]
+            Self::KmsGrab(source) => source.label(),
         }
     }
 
@@ -559,6 +644,10 @@ impl Source {
                 }
             }
             Self::Wayland(source) => source.capture(),
+            #[cfg(target_os = "linux")]
+            Self::FbGrab(source) => source.capture(),
+            #[cfg(target_os = "linux")]
+            Self::KmsGrab(source) => source.capture(),
         }
     }
 }
@@ -709,6 +798,39 @@ pub(crate) mod tests {
         assert_eq!(rgba_to_rgb(&img), vec![1, 2, 3, 5, 6, 7]);
     }
 
+    #[cfg_attr(test, test)]
+    fn framebuffer_backend_is_selectable_not_implicit() {
+        for value in ["fbgrab", "fbdev", "fb", "framebuffer", " FBgrab "] {
+            assert!(use_fbgrab(value), "{value:?} must select the framebuffer");
+        }
+        for value in ["", "auto", "wayland", "x11"] {
+            assert!(
+                !use_fbgrab(value),
+                "{value:?} must not select the framebuffer"
+            );
+        }
+        // The explicit value must never fall through to the portal.
+        assert!(!crate::wayland::use_wayland("fbgrab"));
+    }
+
+    #[cfg_attr(test, test)]
+    fn scanout_backend_is_selectable_not_implicit() {
+        for value in ["kmsgrab", "kms", "drm", " KMSgrab "] {
+            assert!(use_kmsgrab(value), "{value:?} must select the KMS scanout");
+        }
+        for value in ["", "auto", "wayland", "x11", "fbgrab"] {
+            assert!(
+                !use_kmsgrab(value),
+                "{value:?} must not select the KMS scanout"
+            );
+        }
+        // The two direct backends must not claim each other's values, and
+        // neither may fall through to the portal.
+        assert!(!use_fbgrab("kmsgrab"));
+        assert!(!use_kmsgrab("fbgrab"));
+        assert!(!crate::wayland::use_wayland("kmsgrab"));
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn cases() -> Vec<(&'static str, fn())> {
         vec![
@@ -730,6 +852,14 @@ pub(crate) mod tests {
                 paused_capture_serves_snapshot_promptly,
             ),
             ("rgb_conversion_drops_alpha", rgb_conversion_drops_alpha),
+            (
+                "framebuffer_backend_is_selectable_not_implicit",
+                framebuffer_backend_is_selectable_not_implicit,
+            ),
+            (
+                "scanout_backend_is_selectable_not_implicit",
+                scanout_backend_is_selectable_not_implicit,
+            ),
         ]
     }
 }

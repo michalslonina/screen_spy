@@ -149,6 +149,10 @@ token = "..."
 # agent_id = "benjamin-x260"   # stable key; defaults to hostname
 # display_name = "Benjamin"    # UI/MQTT label; defaults to agent_id
 monitor = "primary"        # "primary", "all", or index
+capture_backend = "auto"   # auto | wayland | x11 | fbgrab | kmsgrab (Linux)
+# fb_device = "/dev/fb0"   # only used by capture_backend = "fbgrab"
+# drm_device = "/dev/dri/card1"  # only used by capture_backend = "kmsgrab"
+# kmsgrab_detile = true    # detile a tiled scanout through the GPU
 capture_fps = 1.0
 capture_width = 1280
 crf = 42

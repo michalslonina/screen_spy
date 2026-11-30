@@ -7,7 +7,13 @@ pub mod audio;
 pub mod capture;
 pub mod client;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub(crate) mod detile;
 pub mod encoder;
+#[cfg(target_os = "linux")]
+pub mod fbgrab;
+#[cfg(target_os = "linux")]
+pub mod kmsgrab;
 pub mod logs;
 pub mod media;
 pub mod state;
@@ -24,6 +30,12 @@ pub fn test_cases() -> Vec<(&'static str, fn())> {
     cases.extend(util::tests::cases());
     cases.extend(synthetic::tests::cases());
     cases.extend(capture::tests::cases());
+    #[cfg(target_os = "linux")]
+    cases.extend(fbgrab::tests::cases());
+    #[cfg(target_os = "linux")]
+    cases.extend(kmsgrab::tests::cases());
+    #[cfg(target_os = "linux")]
+    cases.extend(detile::tests::cases());
     cases.extend(wayland::tests::cases());
     cases.extend(encoder::tests::cases());
     cases.extend(media::tests::cases());
